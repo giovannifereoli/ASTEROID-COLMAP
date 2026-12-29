@@ -31,9 +31,8 @@ boresight); positions are body-fixed in km; pixel coordinates follow COLMAP.
 
 from __future__ import annotations
 
-import datetime as dt
 import logging
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 
 import numpy as np
 import pandas as pd
@@ -42,9 +41,9 @@ from tqdm import tqdm
 
 from .camera import FramingCamera
 from .config import Body
-from .geometry import (body_from_j2000, cart_to_latlonr, local_axes, matrix_to_quat, quat_to_matrix,
+from .geometry import (cart_to_latlonr, local_axes, matrix_to_quat, quat_to_matrix,
                        rotation_angle_deg)
-from .metadata import label_geometry
+from .metadata import BODY_QUAT, body_rotation, label_geometry
 from .ncc import _ARCSEC, _rms, estimate_pose
 
 log = logging.getLogger(__name__)
@@ -420,8 +419,9 @@ def relative_poses(matches: pd.DataFrame, meta: pd.DataFrame, body: Body, camera
         * the pose: ``x_km..z_km`` (body-fixed), ``range_km``, ``subsc_lat_deg``,
           ``subsc_lon_deg``, ``qw..qz`` (body-fixed -> camera), ``target_x_km..target_z_km``
           (body centre in the camera frame), ``target_u_px``, ``target_v_px`` (its pixel),
-          ``j2000_x_km..j2000_z_km`` (position in J2000) and ``j2000_qw..j2000_qz``
-          (J2000 -> camera, comparable with the label quaternion);
+          ``j2000_x_km..j2000_z_km`` (position in J2000), ``j2000_qw..j2000_qz``
+          (J2000 -> camera, comparable with the label quaternion) and ``bf_qw..bf_qz``
+          (the J2000 -> body-fixed rotation used, for :func:`fit_trajectory`);
         * 1-sigma: ``sigma_range_km``, ``sigma_east_km``, ``sigma_north_km``,
           ``sigma_rx_arcsec..sigma_rz_arcsec``, ``sigma_target_u_px``, ``sigma_target_v_px``
           and the body-fixed position covariance ``cov_xx_km2 .. cov_zz_km2``;
@@ -498,9 +498,10 @@ def _pose_columns(rp: RelativePose, g: dict, row, body: Body, camera: FramingCam
     lat, lon = rp.subsc_lat_lon
     tc = rp.target_cam
     t_uv, t_sig = rp.target_px(camera)
-    R_bf = body_from_j2000(body, dt.datetime.fromisoformat(str(row["utc"])))
+    R_bf = body_rotation(row, body)
     Cj = R_bf.T @ rp.C
     qj = matrix_to_quat(rp.R @ R_bf)
+    qb = matrix_to_quat(R_bf)
     s_pos, s_att = rp.position_sigma_km(), rp.attitude_sigma_arcsec()
     P = rp.covariance[3:, 3:]
     rec = {
@@ -511,6 +512,7 @@ def _pose_columns(rp: RelativePose, g: dict, row, body: Body, camera: FramingCam
         "target_u_px": t_uv[0], "target_v_px": t_uv[1],
         "j2000_x_km": Cj[0], "j2000_y_km": Cj[1], "j2000_z_km": Cj[2],
         "j2000_qw": qj[0], "j2000_qx": qj[1], "j2000_qy": qj[2], "j2000_qz": qj[3],
+        **dict(zip(BODY_QUAT, qb)),
         "sigma_range_km": s_pos[0], "sigma_east_km": s_pos[1], "sigma_north_km": s_pos[2],
         "sigma_rx_arcsec": s_att[0], "sigma_ry_arcsec": s_att[1], "sigma_rz_arcsec": s_att[2],
         "sigma_target_u_px": t_sig[0], "sigma_target_v_px": t_sig[1],
@@ -547,7 +549,8 @@ def fit_trajectory(rel: pd.DataFrame, body: Body, degree: int = 2) -> pd.DataFra
     rel : pandas.DataFrame
         Output of :func:`relative_poses`; only rows with ``success`` are used.
     body : Body
-        Target body (rotation model).
+        Target body; its rotation model is used for rows without ``bf_qw..bf_qz``
+        (:func:`~asteroid_colmap.metadata.body_rotation`).
     degree : int
         Polynomial degree, lowered to ``n - 2`` (at least 1) for a sequence of ``n`` images;
         sequences with fewer than three images are skipped.
@@ -573,7 +576,7 @@ def fit_trajectory(rel: pd.DataFrame, body: Body, degree: int = 2) -> pd.DataFra
         times = pd.to_datetime(g.utc)
         hours = ((times - times.min()).dt.total_seconds() / 3600.0).to_numpy()
         tc = hours - hours.mean()
-        Rb = np.stack([body_from_j2000(body, t.to_pydatetime()) for t in times])
+        Rb = np.stack([body_rotation(r, body) for _, r in g.iterrows()])
         y = g[["j2000_x_km", "j2000_y_km", "j2000_z_km"]].to_numpy()
         P = np.einsum("nji,njk,nkl->nil", Rb, _covariances(g), Rb)  # to J2000
         W = np.linalg.inv(P)
@@ -631,6 +634,9 @@ def summarize_relative(rel: pd.DataFrame, traj: pd.DataFrame | None = None,
     def med(col):
         return float(ok[col].median()) if col in ok.columns and ok[col].notna().any() else None
 
+    def mean(col):
+        return float(ok[col].mean()) if col in ok.columns and ok[col].notna().any() else None
+
     def rms(col):
         if col not in ok.columns or not ok[col].notna().any():
             return None
@@ -647,7 +653,8 @@ def summarize_relative(rel: pd.DataFrame, traj: pd.DataFrame | None = None,
     for tag in ("label", "sfm"):
         for k in ("range", "east", "north"):
             out[f"rms_{k}_minus_{tag}_km"] = rms(f"{k}_minus_{tag}_km")
-        out[f"mean_range_minus_{tag}_km"] = med(f"range_minus_{tag}_km")
+        out[f"mean_range_minus_{tag}_km"] = mean(f"range_minus_{tag}_km")
+        out[f"median_range_minus_{tag}_km"] = med(f"range_minus_{tag}_km")
         out[f"median_attitude_minus_{tag}_arcsec"] = med(f"attitude_minus_{tag}_arcsec")
         out[f"median_{tag}_rms_px"] = med(f"{tag}_rms_px")
     out["median_attitude_minus_ncc_arcsec"] = med("attitude_minus_ncc_arcsec")

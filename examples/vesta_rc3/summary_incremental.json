@@ -5,78 +5,80 @@
     "RC3": 65,
     "RC3B": 65
   },
-  "num_landmarks": 94331,
-  "num_curated_landmarks": 7495,
+  "num_landmarks": 86641,
+  "num_curated_landmarks": 7369,
   "curated_spacing_km": 10.0,
-  "num_outliers": 6,
+  "max_abs_height_km": 60.0,
+  "num_outliers": 0,
   "grades": {
-    "A": 34364,
-    "B": 40875,
-    "C": 19092
+    "A": 26550,
+    "B": 38880,
+    "C": 21211
   },
-  "num_observations": 829685,
-  "median_track_length": 6.0,
-  "median_reproj_error_px": 0.23539353382068756,
-  "median_tri_angle_deg": 34.65570560368806,
+  "num_observations": 609936,
+  "median_track_length": 5.0,
+  "median_reproj_error_px": 0.0450631070213097,
+  "median_tri_angle_deg": 28.5239200504146,
   "height_km_p05_p50_p95": [
-    -9.746,
-    -0.858,
-    8.252
+    -9.368,
+    -0.865,
+    7.987
   ],
   "lat_range_deg": [
-    -89.90882812607288,
-    80.59167685932624
+    -89.89466248656493,
+    55.92665800379656
   ],
-  "label_pointing_offset_median_px": 2.411781826588066,
+  "label_pointing_offset_median_px": 1.809651524441748,
   "label_pointing_offset_by_sequence_px": {
     "RC3": [
-      -1.983,
-      -0.994
+      -1.44,
+      -0.769
     ],
     "RC3B": [
-      0.817,
-      -2.519
+      0.694,
+      -2.057
     ]
   },
   "alignment": {
     "num_aligned_images": 130,
     "num_used_in_fit": 130,
-    "scale_km_per_unit": 1523.8965897929593,
-    "position_rms_km": 2.1108672004402256,
-    "position_range_rms_km": 1.0681840345130695,
-    "position_lateral_rms_km": 1.82064362419056,
-    "position_max_km": 4.000847792763842,
-    "attitude_median_deg": 0.0206787969811744,
-    "attitude_max_deg": 0.05541027880409147,
-    "boresight_median_px": 3.5374881885786813,
+    "outlier_floor_km": 1.0,
+    "scale_km_per_unit": 1517.152859157157,
+    "position_rms_km": 1.4429469443326854,
+    "position_range_rms_km": 0.8511091720950981,
+    "position_lateral_rms_km": 1.1652077331251418,
+    "position_max_km": 2.612035408039894,
+    "attitude_median_deg": 0.01647118551033162,
+    "attitude_max_deg": 0.040704121676009036,
+    "boresight_median_px": 2.6507359363314817,
     "mirrored_or_reversed": false
   },
   "similarity": {
-    "scale_km_per_unit": 1523.8965897929593,
+    "scale_km_per_unit": 1517.152859157157,
     "R": [
       [
-        -0.08775863921160344,
-        -0.32906788772553536,
-        -0.9402195203842469
+        -0.10521117617789234,
+        -0.34732929400626067,
+        -0.9318223918389047
       ],
       [
-        0.6596647058522519,
-        -0.7264423588425553,
-        0.19267582913309797
+        0.661804159588491,
+        -0.7238487739819176,
+        0.1950851269478159
       ],
       [
-        -0.7464187143263422,
-        -0.6033206647771312,
-        0.28082606423957707
+        -0.7422572753153958,
+        -0.5961587992556902,
+        0.3060209524058401
       ]
     ],
     "t_km": [
-      76.8797534367551,
-      -59.46863573415402,
-      -589.5303718878284
+      77.86532025545858,
+      -59.81642358758986,
+      -590.1630948143082
     ]
   },
   "image_flip": "ud",
   "colmap": "COLMAP 4.2.0.dev0 (Commit 752198c7 on 2026-07-06 without CUDA)",
-  "selected_model": "work_inc/colmap/model_txt/0"
+  "selected_model": "work_inc/colmap/model_txt/refined_adjusted"
 }

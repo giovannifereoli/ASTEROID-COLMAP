@@ -109,7 +109,7 @@ def read_images(path: Path) -> tuple[pd.DataFrame, dict[int, np.ndarray]]:
     rows, kps = [], {}
     lines = _data_lines_keep_empty(path)
     for header, pts in zip(lines[0::2], lines[1::2]):
-        p = header.split()
+        p = header.split(maxsplit=9)  # the image name may contain spaces
         image_id = int(p[0])
         q = np.array(p[1:5], float)
         t = np.array(p[5:8], float)

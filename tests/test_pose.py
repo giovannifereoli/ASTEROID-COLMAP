@@ -149,3 +149,14 @@ def test_fit_trajectory_skips_short_sequences(body):
     assert fit_trajectory(rel, body).empty
     short = fit_trajectory(pd.DataFrame(trajectory_rows(body, "C", 3)), body, degree=2)
     assert (short.degree == 1).all()
+
+
+def test_summarize_relative_mean_and_median():
+    import pandas as pd
+
+    from asteroid_colmap.pose import summarize_relative
+
+    rel = pd.DataFrame({"success": [True] * 3, "num_inliers": [10, 12, 14], "rms_px": [0.2] * 3,
+                        "range_km": [100.0] * 3, "range_minus_label_km": [0.0, 1.0, 5.0]})
+    s = summarize_relative(rel)
+    assert s["mean_range_minus_label_km"] == 2.0 and s["median_range_minus_label_km"] == 1.0

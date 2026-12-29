@@ -5,6 +5,9 @@ COLMAP's camera frame is x right / y down (row index) / z forward. For the label
 come out mirrored - the PNG rows/columns must follow the IK sample/line axes. Rather than
 trusting the display conventions, :func:`detect_flip` renders the lit reference ellipsoid
 from each label's geometry and picks the array flip whose body silhouette matches best.
+
+Images are read by :func:`load_image`: FITS (Dawn FC, Hera AFC), PDS4 labels of binary
+arrays (:mod:`~asteroid_colmap.pds4`), or ordinary 8/16-bit PNG and TIFF files.
 """
 
 from __future__ import annotations
@@ -21,12 +24,15 @@ from tqdm import tqdm
 
 from .camera import FramingCamera
 from .config import Body
-from .geometry import ray_ellipsoid
+from .geometry import quat_to_matrix, ray_ellipsoid
 from .metadata import label_geometry
 
 log = logging.getLogger(__name__)
 
 FLIPS = ("none", "ud", "lr", "rot180")
+# with the four transposed orientations, for cameras whose axis convention is not known
+ALL_FLIPS = FLIPS + ("transpose", "rot90", "rot270", "transverse")
+COMPONENTS = ("largest", "predicted")
 
 
 def load_fits(path: str | Path) -> np.ndarray:
@@ -55,6 +61,36 @@ def load_fits(path: str | Path) -> np.ndarray:
     raise ValueError(f"no 2-D image in {path}")
 
 
+def load_image(path: str | Path) -> np.ndarray:
+    """Image array of a FITS file, a PDS4 label or a PNG/TIFF/JPEG file, in stored order.
+
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        ``.xml`` / ``.lblx``: PDS4 label, read with :func:`~asteroid_colmap.pds4.read_image`;
+        ``.png``, ``.tif``, ``.tiff``, ``.jpg``, ``.jpeg``: read with Pillow (colour images
+        are averaged to grey); anything else is read as FITS (:func:`load_fits`).
+
+    Returns
+    -------
+    numpy.ndarray
+        ``float32`` 2-D image without NaN or infinities.
+    """
+    suffix = Path(path).suffix.lower()
+    if suffix in (".xml", ".lblx"):
+        from .pds4 import read_image
+
+        img = read_image(path)
+    elif suffix in (".png", ".tif", ".tiff", ".jpg", ".jpeg"):
+        with Image.open(path) as im:
+            img = np.asarray(im, dtype=np.float32)
+        if img.ndim == 3:
+            img = img[..., :3].mean(axis=-1)
+    else:
+        return load_fits(path)
+    return np.nan_to_num(np.asarray(img, dtype=np.float32))
+
+
 def apply_flip(img: np.ndarray, flip: str) -> np.ndarray:
     """Flip an image array.
 
@@ -63,8 +99,11 @@ def apply_flip(img: np.ndarray, flip: str) -> np.ndarray:
     img : numpy.ndarray
         2-D image.
     flip : str
-        One of :data:`FLIPS`: ``"none"``, ``"ud"`` (rows reversed), ``"lr"`` (columns
-        reversed) or ``"rot180"`` (both).
+        One of :data:`ALL_FLIPS`: ``"none"``, ``"ud"`` (rows reversed), ``"lr"`` (columns
+        reversed), ``"rot180"`` (both), ``"transpose"`` (rows and columns swapped),
+        ``"rot90"`` / ``"rot270"`` (:func:`numpy.rot90` with ``k = 1`` / ``k = 3``, i.e.
+        counter-clockwise / clockwise as displayed) or ``"transverse"`` (transpose of the
+        180-degree rotation).
 
     Returns
     -------
@@ -74,18 +113,48 @@ def apply_flip(img: np.ndarray, flip: str) -> np.ndarray:
     Raises
     ------
     ValueError
-        If ``flip`` is not in :data:`FLIPS`.
+        If ``flip`` is not in :data:`ALL_FLIPS`.
     """
-    if flip not in FLIPS:
-        raise ValueError(f"flip must be one of {FLIPS}")
-    return {"none": img, "ud": img[::-1], "lr": img[:, ::-1], "rot180": img[::-1, ::-1]}[flip]
+    if flip not in ALL_FLIPS:
+        raise ValueError(f"flip must be one of {ALL_FLIPS}")
+    return {"none": img, "ud": img[::-1], "lr": img[:, ::-1], "rot180": img[::-1, ::-1],
+            "transpose": img.T, "rot90": np.rot90(img, 1), "rot270": np.rot90(img, 3),
+            "transverse": img[::-1, ::-1].T}[flip]
 
 
-def body_mask(img: np.ndarray, rel_threshold: float = 0.06) -> np.ndarray:
+def stored_index(row, col, flip: str, shape: tuple[int, int]):
+    """Stored-array indices of a pixel of the flipped image (inverse of :func:`apply_flip`).
+
+    Parameters
+    ----------
+    row, col : array_like
+        Row and column in the flipped image (0-based, may be fractional).
+    flip : str
+        The flip that was applied (:data:`ALL_FLIPS`).
+    shape : tuple of int
+        ``(height, width)`` of the flipped image.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        ``(row, col)`` of the same pixel in the array as stored, so that
+        ``apply_flip(img, flip)[r, c] == img[stored_index(r, c, flip, shape)]``.
+    """
+    r, c = np.asarray(row, float), np.asarray(col, float)
+    H, W = shape
+    return {"none": (r, c), "ud": (H - 1 - r, c), "lr": (r, W - 1 - c),
+            "rot180": (H - 1 - r, W - 1 - c), "transpose": (c, r), "rot90": (c, H - 1 - r),
+            "rot270": (W - 1 - c, r), "transverse": (W - 1 - c, H - 1 - r)}[flip]
+
+
+def body_mask(img: np.ndarray, rel_threshold: float = 0.06,
+              predicted: np.ndarray | None = None, step: int = 4) -> np.ndarray:
     """Mask of the illuminated body.
 
-    Keeps the pixels brighter than ``rel_threshold`` times the 99.5th percentile, then
-    the largest connected component, with its holes filled.
+    Keeps the pixels brighter than ``rel_threshold`` times the 99.5th percentile, then one
+    connected component, with its holes filled: the largest one, or, with ``predicted``,
+    the one that covers most of the predicted lit target (the largest if none does). The
+    second rule picks a small target such as Dimorphos when a larger body shares the frame.
 
     Parameters
     ----------
@@ -93,6 +162,11 @@ def body_mask(img: np.ndarray, rel_threshold: float = 0.06) -> np.ndarray:
         2-D image.
     rel_threshold : float
         Threshold as a fraction of the 99.5th percentile.
+    predicted : numpy.ndarray, optional
+        Boolean lit-target mask on the decimated grid of :func:`sample_grid` with ``step``
+        (:func:`predicted_lit_mask`).
+    step : int
+        Decimation of ``predicted`` (px).
 
     Returns
     -------
@@ -104,7 +178,15 @@ def body_mask(img: np.ndarray, rel_threshold: float = 0.06) -> np.ndarray:
     labels, n = ndimage.label(mask)
     if n > 1:
         sizes = ndimage.sum(mask, labels, index=np.arange(1, n + 1))
-        mask = labels == (1 + int(np.argmax(sizes)))
+        keep = 1 + int(np.argmax(sizes))
+        if predicted is not None:
+            rows = np.arange(step // 2, img.shape[0], step)[:predicted.shape[0]]
+            cols = np.arange(step // 2, img.shape[1], step)[:predicted.shape[1]]
+            lab = labels[np.ix_(rows, cols)][predicted[:len(rows), :len(cols)]]
+            overlap = np.bincount(lab, minlength=n + 1)[1:]
+            if overlap.max() > 0:
+                keep = 1 + int(np.argmax(overlap))
+        mask = labels == keep
     return ndimage.binary_fill_holes(mask)
 
 
@@ -175,6 +257,59 @@ def sample_grid(camera: FramingCamera, step: int) -> tuple[np.ndarray, np.ndarra
     return np.arange(step // 2, camera.height, step), np.arange(step // 2, camera.width, step)
 
 
+def excluded_mask(row, body: Body, camera: FramingCamera, margin_px: float = 8.0) -> np.ndarray:
+    """Pixels where another body (e.g. Dimorphos next to Didymos) is in front of the target.
+
+    Uses the metadata columns ``excl{k}_x_km..excl{k}_z_km`` (spacecraft -> body ``k``,
+    J2000) and ``excl{k}_radius_km`` written by :mod:`~asteroid_colmap.ingest`: each body
+    is a sphere of that radius, and a pixel is excluded where its ray meets the sphere before
+    the target ellipsoid (or misses the target). The mask is then grown by ``margin_px``.
+
+    Parameters
+    ----------
+    row : pandas.Series or dict
+        Metadata row.
+    body : Body
+        Target body.
+    camera : FramingCamera
+        Camera model.
+    margin_px : float
+        Growth of the excluded region (px), for the uncertainty of the predicted positions.
+
+    Returns
+    -------
+    numpy.ndarray
+        Boolean ``(height, width)`` mask in COLMAP pixel axes; all False when the row has no
+        ``excl*`` columns.
+    """
+    out = np.zeros((camera.height, camera.width), bool)
+    k = 0
+    keys = list(row.keys()) if hasattr(row, "keys") else []
+    if f"excl{k}_x_km" not in keys:
+        return out
+    U, V = np.meshgrid(np.arange(camera.width) + 0.5, np.arange(camera.height) + 0.5)
+    rays_cam = camera.pixel_rays(U, V)
+    g = label_geometry(row, body)
+    rays_bf = rays_cam @ g["R_cam_from_bf"]
+    pts, hit = ray_ellipsoid(g["sc_bf"], rays_bf, body.radii_km)
+    depth = np.where(hit, np.linalg.norm(np.nan_to_num(pts) - g["sc_bf"], axis=-1), np.inf)
+    R_cam = quat_to_matrix([row["qw"], row["qx"], row["qy"], row["qz"]])
+    while f"excl{k}_x_km" in keys:
+        v = np.array([row[f"excl{k}_x_km"], row[f"excl{k}_y_km"], row[f"excl{k}_z_km"]], float)
+        r = float(row[f"excl{k}_radius_km"])
+        k += 1
+        if not (np.all(np.isfinite(v)) and np.isfinite(r)):
+            continue
+        c = R_cam @ v  # body centre in the camera frame
+        b = rays_cam @ c
+        disc = b * b - (c @ c - r * r)
+        lam = np.where(disc > 0, b - np.sqrt(np.maximum(disc, 0.0)), np.inf)
+        out |= (disc > 0) & (lam > 0) & (lam < depth)
+    if margin_px > 0 and out.any():
+        out = ndimage.distance_transform_edt(~out) <= margin_px
+    return out
+
+
 def predicted_lit_mask(row, body: Body, camera: FramingCamera, step: int = 4) -> np.ndarray:
     """Lit part of the reference ellipsoid as seen with the label geometry.
 
@@ -216,12 +351,13 @@ def _iou(a: np.ndarray, b: np.ndarray) -> float:
 
 def orientation_scores(
     meta: pd.DataFrame, body: Body, camera: FramingCamera, n_samples: int = 12, step: int = 4,
-    rel_threshold: float = 0.06,
+    rel_threshold: float = 0.06, flips: tuple[str, ...] = FLIPS, component: str = "largest",
 ) -> pd.DataFrame:
     """Silhouette agreement for every candidate flip on a sample of images.
 
     For ``n_samples`` images spread evenly over ``meta``, the observed body mask of each
-    flipped FITS array is compared with :func:`predicted_lit_mask`.
+    flipped image array is compared with :func:`predicted_lit_mask`. Flips that change the
+    image shape to something other than the camera's are skipped.
 
     Parameters
     ----------
@@ -237,6 +373,10 @@ def orientation_scores(
         Grid decimation (px) for the comparison.
     rel_threshold : float
         Passed to :func:`body_mask`.
+    flips : tuple of str
+        Candidate flips (:data:`FLIPS` or :data:`ALL_FLIPS`).
+    component : str
+        ``"largest"`` or ``"predicted"``, see :func:`body_mask`.
 
     Returns
     -------
@@ -249,9 +389,13 @@ def orientation_scores(
     for i in idx:
         r = meta.iloc[i]
         pred = predicted_lit_mask(r, body, camera, step)
-        img = load_fits(r["fit_path"])
-        for flip in FLIPS:
-            obs = body_mask(apply_flip(img, flip), rel_threshold)[np.ix_(rows, cols)]
+        img = load_image(r["fit_path"])
+        for flip in flips:
+            flipped = apply_flip(img, flip)
+            if flipped.shape != (camera.height, camera.width):
+                continue
+            hint = pred if component == "predicted" else None
+            obs = body_mask(flipped, rel_threshold, hint, step)[np.ix_(rows, cols)]
             records.append({"image": r["image"], "flip": flip, "iou": _iou(obs, pred)})
     return pd.DataFrame(records)
 
@@ -260,7 +404,7 @@ def detect_flip(meta, body, camera, **kw) -> tuple[str, pd.DataFrame]:
     """Choose the array flip whose silhouettes best match the label geometry.
 
     Logs the mean IoU of every flip, and warns if the best mean is below 0.5 or beats
-    the runner-up by less than 0.03.
+    the runner-up by less than 0.03 (see the figure ``plots/03_orientation_check``).
 
     Parameters
     ----------
@@ -277,11 +421,14 @@ def detect_flip(meta, body, camera, **kw) -> tuple[str, pd.DataFrame]:
         Output of :func:`orientation_scores`.
     """
     scores = orientation_scores(meta, body, camera, **kw)
+    if scores.empty:
+        raise RuntimeError("no candidate flip gives the camera's image size")
     mean = scores.groupby("flip")["iou"].mean().sort_values(ascending=False)
     best = str(mean.index[0])
     log.info("orientation check (mean IoU): %s", ", ".join(f"{k}={v:.3f}" for k, v in mean.items()))
-    if mean.iloc[0] < 0.5 or mean.iloc[0] - mean.iloc[1] < 0.03:
-        log.warning("orientation check is ambiguous - inspect plots/orientation_check.png")
+    if mean.iloc[0] < 0.5 or (len(mean) > 1 and mean.iloc[0] - mean.iloc[1] < 0.03):
+        log.warning("orientation check is ambiguous - inspect plots/03_orientation_check.pdf "
+                    "(asteroid-colmap plot) or pass --flip")
     return best, scores
 
 
@@ -295,12 +442,15 @@ def prepare(
     erode_px: float = 8.0,
     rel_threshold: float = 0.06,
     gamma: float = 1.0,
+    flips: tuple[str, ...] = FLIPS,
+    component: str = "largest",
 ) -> dict:
     """Write the COLMAP input images and feature masks.
 
-    Each FITS image is flipped, stretched to 8 bits and written as
-    ``images_dir/<image>``; its feature mask is written as ``masks_dir/<image>.png``,
-    the name COLMAP expects for ``ImageReader.mask_path``.
+    Each image is flipped, stretched to 8 bits and written as ``images_dir/<image>``; its
+    feature mask is written as ``masks_dir/<image>.png``, the name COLMAP expects for
+    ``ImageReader.mask_path``. Where the metadata list other bodies (``excl*`` columns,
+    :func:`excluded_mask`), the pixels they cover are removed from the feature mask.
 
     Parameters
     ----------
@@ -320,13 +470,18 @@ def prepare(
         Body threshold, see :func:`body_mask`.
     gamma : float
         Stretch exponent, see :func:`to_uint8`.
+    flips : tuple of str
+        Candidates of the orientation check (``flip="auto"``).
+    component : str
+        Target component of :func:`body_mask`: ``"largest"`` or ``"predicted"``.
 
     Returns
     -------
     dict
         ``flip`` (the one applied), ``erode_px``, ``rel_threshold``, ``gamma``,
-        ``orientation_scores`` (list of records, or ``None`` if ``flip`` was given) and
-        ``images`` (per image: ``image``, ``body_fraction``, ``feature_fraction``).
+        ``component``, ``orientation_scores`` (list of records, or ``None`` if ``flip`` was
+        given) and ``images`` (per image: ``image``, ``body_fraction``,
+        ``feature_fraction``, ``excluded_fraction``).
 
     Raises
     ------
@@ -336,24 +491,32 @@ def prepare(
     images_dir.mkdir(parents=True, exist_ok=True)
     masks_dir.mkdir(parents=True, exist_ok=True)
     scores = None
+    if component not in COMPONENTS:
+        raise ValueError(f"component must be one of {COMPONENTS}")
     if flip == "auto":
-        flip, scores = detect_flip(meta, body, camera, rel_threshold=rel_threshold)
+        flip, scores = detect_flip(meta, body, camera, rel_threshold=rel_threshold, flips=flips,
+                                   component=component)
     stats = []
     for _, r in tqdm(meta.iterrows(), total=len(meta), desc="prepare", unit="img"):
-        img = apply_flip(load_fits(r["fit_path"]), flip)
+        img = apply_flip(load_image(r["fit_path"]), flip)
         if img.shape != (camera.height, camera.width):
             raise ValueError(f"{r['image']}: shape {img.shape} does not match the camera model")
-        body_px = body_mask(img, rel_threshold)
+        hint = predicted_lit_mask(r, body, camera) if component == "predicted" else None
+        body_px = body_mask(img, rel_threshold, hint)
         keep = feature_mask(body_px, erode_px)
-        Image.fromarray(to_uint8(img, body_px, gamma)).save(images_dir / r["image"])
+        other = excluded_mask(r, body, camera, margin_px=max(erode_px, 0.0))
+        keep &= ~other
+        Image.fromarray(to_uint8(img, body_px & ~other, gamma)).save(images_dir / r["image"])
         Image.fromarray((keep * 255).astype(np.uint8)).save(masks_dir / f"{r['image']}.png")
         stats.append({"image": r["image"], "body_fraction": float(body_px.mean()),
-                      "feature_fraction": float(keep.mean())})
+                      "feature_fraction": float(keep.mean()),
+                      "excluded_fraction": float(other.mean())})
     return {
         "flip": flip,
         "erode_px": erode_px,
         "rel_threshold": rel_threshold,
         "gamma": gamma,
+        "component": component,
         "orientation_scores": None if scores is None else scores.to_dict(orient="records"),
         "images": stats,
     }

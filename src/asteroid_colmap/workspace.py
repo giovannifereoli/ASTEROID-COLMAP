@@ -22,7 +22,7 @@ class Workspace:
     raw : pathlib.Path
         ``raw/``: untouched PDS downloads (FITS + LBL), one sub-directory per sequence.
     metadata_csv : pathlib.Path
-        ``metadata.csv``: per-image label geometry.
+        ``metadata.csv``: per-image geometry (from the PDS3 labels or from SPICE).
     images : pathlib.Path
         ``images/``: 8-bit PNGs fed to COLMAP.
     masks : pathlib.Path
@@ -52,6 +52,8 @@ class Workspace:
         (:class:`~asteroid_colmap.ncc.Templates`).
     navigation : pathlib.Path
         ``navigation/``: NCC matching runs on new images, one sub-directory per run.
+    kernels : pathlib.Path
+        ``kernels/``: SPICE kernels and the local metakernel (``spice`` datasets).
     """
     root: Path
 
@@ -75,6 +77,7 @@ class Workspace:
     plots = property(lambda self: self.root / "plots")
     templates = property(lambda self: self.root / "catalog" / "templates.npz")  # NCC maplets
     navigation = property(lambda self: self.root / "navigation")  # NCC matching runs
+    kernels = property(lambda self: self.root / "kernels")  # SPICE kernels (Hera)
 
     def write_json(self, path: Path, data: dict[str, Any]) -> None:
         """Write a dictionary as indented JSON, creating parent directories.

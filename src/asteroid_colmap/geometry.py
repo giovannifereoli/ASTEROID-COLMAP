@@ -247,7 +247,8 @@ def local_axes(C: np.ndarray) -> np.ndarray:
     Parameters
     ----------
     C : numpy.ndarray
-        ``(3,)`` body-fixed position, not on the pole axis.
+        ``(3,)`` body-fixed position. On the pole axis, where east is undefined, "east" is
+        taken along ``z x x`` (the body y axis) instead.
 
     Returns
     -------
@@ -255,8 +256,10 @@ def local_axes(C: np.ndarray) -> np.ndarray:
         ``(3, 3)``; ``axes @ d`` splits a position difference ``d`` into its range, east and
         north components.
     """
-    up = C / np.linalg.norm(C)
+    up = np.asarray(C, float) / np.linalg.norm(C)
     east = np.cross([0.0, 0.0, 1.0], up)
+    if np.linalg.norm(east) < 1e-12:
+        east = np.cross(up, [1.0, 0.0, 0.0]) * np.sign(up[2])
     east /= np.linalg.norm(east)
     return np.vstack([up, east, np.cross(up, east)])
 
