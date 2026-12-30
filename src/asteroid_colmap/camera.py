@@ -9,6 +9,16 @@ Dawn FC model (NAIF IK ``dawn_fc_v10.ti``)::
 With normalised coordinates x = X / FL this is exactly COLMAP's OPENCV model with
 fx = FL Kx, fy = FL Ky and k1 = E1 FL^2 (k2 = p1 = p2 = 0). The IK centre (511.5, 511.5) is
 in 0-based pixel-centre coordinates; COLMAP puts pixel centres at +0.5, hence cx = cy = 512.
+
+Hera AFC model (ESA IK ``hera_afc_v06.ti``, in-flight calibration by the ESA SPICE Service)::
+
+    (px, py) = (x, y) (1 + k1 (x^2 + y^2))        x = X / Z, y = Y / Z
+    (u, v) = (fx px + cx, fy py + cy)
+
+which is COLMAP's OPENCV model as it stands: fx = fy = 10600 px (106 mm over 10 um pixels),
+k1 = -1.28449 (AFC-1) or -0.40565 (AFC-2), and cx = cy = 510, the centre of the 1020 x 1020
+detector with pixel centres at +0.5. In IK terms (:class:`FramingCamera`) that is a centre of
+509.5 and E1 = k1 / FL^2.
 """
 
 from __future__ import annotations
@@ -125,7 +135,8 @@ class FramingCamera:
         """Back-project COLMAP pixel coordinates to unit camera-frame rays.
 
         The radial distortion is removed by fixed-point iteration; the correction is below
-        0.1 % across the 5.5 deg field of view, so a few iterations are enough.
+        1 % across the 5.5 deg fields of view of Dawn FC and Hera AFC, so a few iterations
+        are enough.
 
         Parameters
         ----------
@@ -149,6 +160,35 @@ class FramingCamera:
         return rays / np.linalg.norm(rays, axis=-1, keepdims=True)
 
 
+def hera_afc(name: str, k1: float, focal_length_mm: float = 106.0, pitch_mm: float = 0.010,
+             size: int = 1020, center_colmap_px: float = 510.0) -> FramingCamera:
+    """Hera AFC camera from the constants of the ESA IK (``INS-911x0_DIST_*``).
+
+    Parameters
+    ----------
+    name : str
+        Camera name.
+    k1 : float
+        Radial coefficient on normalised coordinates (``INS-911x0_DIST_K1``).
+    focal_length_mm : float
+        Focal length (``INS-911x0_FOCAL_LENGTH``).
+    pitch_mm : float
+        Pixel pitch (``INS-911x0_PIXEL_SIZE``, given in microns in the IK).
+    size : int
+        Detector width and height (px).
+    center_colmap_px : float
+        Principal point ``cx = cy`` in COLMAP coordinates (``INS-911x0_DIST_CX``).
+
+    Returns
+    -------
+    FramingCamera
+    """
+    return FramingCamera(name=name, focal_length_mm=focal_length_mm,
+                         pixel_pitch_mm=(pitch_mm, pitch_mm),
+                         center_px=(center_colmap_px - 0.5, center_colmap_px - 0.5),
+                         radial_e1_per_mm2=k1 / focal_length_mm**2, width=size, height=size)
+
+
 CAMERAS: dict[str, FramingCamera] = {
     # FC2 (NAIF ID -203121), clear filter F1
     "dawn_fc2_f1": FramingCamera(
@@ -160,7 +200,14 @@ CAMERAS: dict[str, FramingCamera] = {
         width=1024,
         height=1024,
     ),
+    # Hera Asteroid Framing Cameras (NAIF IDs -91110 and -91120, frames HERA_AFC-1/-2)
+    "hera_afc1": hera_afc("Hera AFC-1", k1=-1.28449),
+    "hera_afc2": hera_afc("Hera AFC-2", k1=-0.40565),
 }
+
+# SPICE frame of each camera, for poses computed from kernels (asteroid_colmap.spice).
+SPICE_FRAMES: dict[str, str] = {"dawn_fc2_f1": "DAWN_FC2", "hera_afc1": "HERA_AFC-1",
+                                "hera_afc2": "HERA_AFC-2"}
 
 
 def get_camera(key: str) -> FramingCamera:

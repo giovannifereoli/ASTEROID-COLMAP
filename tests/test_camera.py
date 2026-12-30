@@ -45,4 +45,4 @@ def test_pixel_frames_invert_the_image_flip(camera, flip):
 
 def test_apply_flip_rejects_unknown():
     with pytest.raises(ValueError):
-        apply_flip(np.zeros((2, 2)), "transpose")
+        apply_flip(np.zeros((2, 2)), "mirror")

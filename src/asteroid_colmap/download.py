@@ -72,7 +72,8 @@ def make_session() -> requests.Session:
     requests.Session
     """
     session = requests.Session()
-    session.headers["User-Agent"] = f"asteroid-colmap/{__version__} (+https://github.com/colmap/colmap)"
+    # name this package, not COLMAP: the archives should see who is downloading
+    session.headers["User-Agent"] = f"asteroid-colmap/{__version__} python-requests/{requests.__version__}"
     retry = Retry(total=5, backoff_factor=1.0, status_forcelist=(429, 500, 502, 503, 504))
     session.mount("https://", HTTPAdapter(max_retries=retry, pool_maxsize=16))
     return session
@@ -169,7 +170,9 @@ def _fetch(session: requests.Session, url: str, dest: Path) -> bool:
     Raises
     ------
     OSError
-        If fewer bytes than ``Content-Length`` arrived.
+        If fewer bytes than ``Content-Length`` arrived. With a ``Content-Encoding`` (a text
+        file sent gzipped) the header counts the bytes on the wire, not the decoded file, so
+        those are what is compared.
     requests.HTTPError
         On an HTTP error status.
     """
@@ -182,7 +185,9 @@ def _fetch(session: requests.Session, url: str, dest: Path) -> bool:
         with open(tmp, "wb") as fh:
             for chunk in resp.iter_content(1 << 20):
                 fh.write(chunk)
-    if expected and tmp.stat().st_size != expected:
+        encoded = resp.headers.get("Content-Encoding", "identity").strip().lower() not in ("", "identity")
+        received = resp.raw.tell() if encoded else tmp.stat().st_size
+    if expected and received != expected:
         tmp.unlink()
         raise OSError(f"truncated download: {url}")
     tmp.replace(dest)

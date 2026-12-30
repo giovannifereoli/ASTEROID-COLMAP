@@ -28,6 +28,11 @@ Two mapping modes:
     body frame afterwards by the similarity fit in :mod:`.georef`. On the RC3 set it
     registers all images and agrees with the label-poses catalog to 16 m after removing
     a common offset, so it serves as an independent check of the label pointing.
+
+Sub-pixel refinement (``refine_keypoints``, on by default): SIFT and COLMAP only decide which
+keypoints form a track; every observation but the least-foreshortened one is then measured
+again from the pixels by least-squares matching, and the model is bundle-adjusted once more
+with the refined positions (:mod:`.refine`, :func:`refine_reconstruction`).
 """
 
 from __future__ import annotations
@@ -49,7 +54,7 @@ from .camera import FramingCamera
 from .config import Body
 from .geometry import matrix_to_quat
 from .metadata import label_geometry
-from .model_io import count_registered_images
+from .model_io import count_registered_images, read_model
 from .pairs import view_angle_pairs, write_pairs
 from .workspace import Workspace
 
@@ -124,6 +129,18 @@ class ReconstructionOptions:
         COLMAP threads; -1 uses all cores.
     use_gpu : bool
         Run SIFT extraction and matching on the GPU.
+    refine_keypoints : bool
+        Measure the tracks again by least-squares matching and bundle-adjust once more
+        (:func:`refine_reconstruction`).
+    refine_half_px : int
+        LSM window half-width (px).
+    refine_min_corr : float
+        Smallest accepted LSM correlation.
+    refine_max_shift_px : float
+        Largest accepted LSM move from the SIFT keypoint (px).
+    refine_keep_unrefined : bool
+        Keep the observations LSM cannot refine, at their SIFT position, instead of
+        dropping them (:class:`~asteroid_colmap.refine.RefineOptions`).
     """
     mode: str = "label-poses"  # label-poses | incremental (see module docstring)
     refine_poses: bool = True  # label-poses: bundle-adjust the poses, not only the points
@@ -148,6 +165,11 @@ class ReconstructionOptions:
     min_model_size: int = 10
     num_threads: int = -1
     use_gpu: bool = False
+    refine_keypoints: bool = True  # LSM re-measurement of the tracks + a final adjustment
+    refine_half_px: int = 10  # LSM windows of 2 h + 1 px
+    refine_min_corr: float = 0.9
+    refine_max_shift_px: float = 2.0
+    refine_keep_unrefined: bool = False
 
 
 def colmap_executable(explicit: str | None = None) -> str:
@@ -559,7 +581,70 @@ def map_images(exe, ws: Workspace, camera: FramingCamera, opt: ReconstructionOpt
     }, ws.logs)
 
 
-def export_models(exe, ws: Workspace, subdirs: list[Path] | None = None) -> list[dict]:
+def refine_reconstruction(exe, ws: Workspace, model_dir: Path, meta: pd.DataFrame,
+                          camera: FramingCamera, opt: ReconstructionOptions, flip: str | None = None,
+                          progress: bool = True) -> tuple[Path, dict]:
+    """Measure the tracks of a model again by least-squares matching and bundle-adjust it.
+
+    The images are read from the original data (``fit_path`` in ``meta``, flipped as in the
+    prepare step), not from the 8-bit PNGs, so the windows keep their full precision; images
+    missing from ``meta`` are read from ``ws.images``. Writes ``sparse/refined`` (TXT,
+    :func:`~asteroid_colmap.refine.write_refined_model`) and ``sparse/refined_adjusted``.
+
+    Parameters
+    ----------
+    exe : str
+        COLMAP executable.
+    ws : Workspace
+        Working directory.
+    model_dir : pathlib.Path
+        TXT model to refine.
+    meta : pandas.DataFrame
+        Image metadata, with ``image`` and ``fit_path``.
+    camera : FramingCamera
+        Camera model.
+    opt : ReconstructionOptions
+        ``refine_*`` settings, and ``refine_poses`` for the adjustment.
+    flip : str, optional
+        Image flip; defaults to the one in ``prepare.json``.
+    progress : bool
+        Show progress bars.
+
+    Returns
+    -------
+    model : pathlib.Path
+        The adjusted binary model ``sparse/refined_adjusted``.
+    stats : dict
+        :func:`~asteroid_colmap.refine.refine_model` statistics.
+    """
+    from PIL import Image
+
+    from .lsm import LSMOptions
+    from .preprocess import apply_flip, load_image
+    from .refine import RefineOptions, refine_model, write_refined_model
+
+    if flip is None:
+        flip = ws.read_json(ws.prepare_json).get("flip", "none") if ws.prepare_json.exists() else "none"
+    paths = dict(zip(meta["image"], meta["fit_path"])) if "fit_path" in meta else {}
+
+    def load(name):
+        if name in paths and Path(paths[name]).exists():
+            return apply_flip(load_image(paths[name]), flip)
+        return np.asarray(Image.open(ws.images / name), float)
+
+    model = read_model(model_dir)
+    ropt = RefineOptions(lsm=LSMOptions(half_px=opt.refine_half_px, min_corr=opt.refine_min_corr,
+                                        max_shift_px=opt.refine_max_shift_px),
+                         keep_unrefined=opt.refine_keep_unrefined)
+    obs, stats = refine_model(model, load, camera, ropt, progress=progress)
+    txt = write_refined_model(model_dir, obs, model, ws.sparse / "refined")
+    out = ws.sparse / "refined_adjusted"
+    _bundle_adjust(exe, ws, opt, txt, out, tag="bundle_adjuster_refined")
+    return out, stats
+
+
+def export_models(exe, ws: Workspace, subdirs: list[Path] | None = None,
+                  keep: bool = False) -> list[dict]:
     """Convert binary sub-models to TXT under ``model_txt/<name>``.
 
     Parameters
@@ -567,9 +652,11 @@ def export_models(exe, ws: Workspace, subdirs: list[Path] | None = None) -> list
     exe : str
         COLMAP executable.
     ws : Workspace
-        Working directory; ``model_txt/`` is replaced.
+        Working directory; ``model_txt/`` is replaced unless ``keep``.
     subdirs : list of pathlib.Path, optional
         Models to convert; default every sub-directory of ``sparse/``.
+    keep : bool
+        Add to ``model_txt/`` instead of replacing it (an existing ``<name>`` is replaced).
 
     Returns
     -------
@@ -577,12 +664,14 @@ def export_models(exe, ws: Workspace, subdirs: list[Path] | None = None) -> list
         ``name``, ``path`` (TXT directory) and ``num_images``, sorted by ``num_images``,
         largest first.
     """
-    if ws.model_txt.exists():
+    if ws.model_txt.exists() and not keep:
         shutil.rmtree(ws.model_txt)
     models = []
     subdirs = subdirs if subdirs is not None else sorted(p for p in ws.sparse.iterdir() if p.is_dir())
     for sub in subdirs:
         out = ws.model_txt / sub.name
+        if out.exists():
+            shutil.rmtree(out)
         out.mkdir(parents=True)
         run_colmap(exe, "model_converter",
                    {"input_path": sub, "output_path": out, "output_type": "TXT"}, ws.logs,
@@ -629,8 +718,10 @@ def reconstruct(
         Also written to ``colmap/reconstruct.json``: ``colmap`` (version), ``options``,
         ``camera`` (``model``, ``params``), ``num_input_images``, ``num_pairs``
         (``None`` with ``skip_features``), ``models`` (:func:`export_models`),
-        ``selected_model`` (path of the largest model) and ``timings`` (``features_s``,
-        ``matching_s``, ``mapping_s``).
+        ``selected_model`` (path of the largest model, after refinement when it ran),
+        ``refinement`` (:func:`~asteroid_colmap.refine.refine_model` statistics, or
+        ``None``) and ``timings`` (``features_s``, ``matching_s``, ``mapping_s``,
+        ``refine_s``).
 
     Raises
     ------
@@ -680,6 +771,14 @@ def reconstruct(
     timings["mapping_s"] = time.time() - t0
     if not models:
         raise RuntimeError("COLMAP produced no model; see colmap/logs/")
+    refinement = None
+    if opt.refine_keypoints:
+        t0 = time.time()
+        best = Path(models[0]["path"])
+        out, refinement = refine_reconstruction(exe, ws, best, meta, camera, opt)
+        refined = export_models(exe, ws, [out], keep=True)
+        models = refined + [m for m in models if m["path"] != str(refined[0]["path"])]
+        timings["refine_s"] = time.time() - t0
     info = {
         "colmap": colmap_version(exe),
         "options": asdict(opt),
@@ -688,6 +787,7 @@ def reconstruct(
         "num_pairs": n_pairs,
         "models": models,
         "selected_model": models[0]["path"],
+        "refinement": refinement,
         "timings": timings,
     }
     ws.write_json(ws.reconstruct_json, info)

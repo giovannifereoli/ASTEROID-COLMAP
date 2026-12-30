@@ -55,3 +55,32 @@ def test_read_model_without_points(tmp_path):
     m = read_model(tmp_path)
     assert len(m.points) == 0 and len(m.observations) == 0
     assert {"u", "v"} <= set(m.observations.columns)
+
+
+def test_image_names_with_spaces(tmp_path):
+    (tmp_path / "cameras.txt").write_text(CAMERAS)
+    (tmp_path / "images.txt").write_text(IMAGES.replace("a.png", "AFC-1 image 01.png"))
+    (tmp_path / "points3D.txt").write_text(POINTS)
+    assert read_model(tmp_path).images.loc[0, "name"] == "AFC-1 image 01.png"
+
+
+def test_write_refined_model_round_trip(tmp_path):
+    from asteroid_colmap.refine import write_refined_model
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "cameras.txt").write_text(CAMERAS)
+    (src / "images.txt").write_text(IMAGES.replace("30.0 40.0 -1", "30.0 40.0 2"))
+    (src / "points3D.txt").write_text(POINTS + "2 1 1 9 0 0 0 0.5 1 1\n")
+    m = read_model(src)
+    obs = m.observations.copy()
+    obs["keep"] = True
+    obs.loc[(obs.point3d_id == 1) & (obs.image_id == 2), ["u", "v"]] = [50.25, 59.5]
+    obs.loc[obs.point3d_id == 2, "keep"] = False  # point 2 dropped
+    r = read_model(write_refined_model(src, obs, m, tmp_path / "out"))
+    assert r.points.point3d_id.tolist() == [1]
+    o = r.observations.sort_values("image_id")
+    np.testing.assert_allclose(o[["u", "v"]].to_numpy(), [[10, 20], [50.25, 59.5]])
+    # the keypoint of the dropped point is still there, without its 3-D point
+    images = (tmp_path / "out" / "images.txt").read_text().splitlines()
+    assert images[1].split()[-1] == "-1" and images[1].split()[3] == "30.0"

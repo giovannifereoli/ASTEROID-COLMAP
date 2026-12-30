@@ -45,7 +45,8 @@ from .config import Body
 from .geometry import matrix_to_quat, quat_to_matrix, ray_ellipsoid, rotation_angle_deg
 from .georef import pointing_offsets
 from .metadata import label_geometry
-from .preprocess import apply_flip, load_fits
+from .lsm import LSMOptions, SplineImage, lsm
+from .preprocess import apply_flip, load_image
 
 log = logging.getLogger(__name__)
 
@@ -217,12 +218,12 @@ def local_frames(X: np.ndarray, points: np.ndarray, radii, radius_km: float = 12
 
 
 def height_grids(X, e, N, n, points, size: int, spacing_km: float,
-                 bandwidth_km: float = 2.0) -> np.ndarray:
+                 bandwidth_km: float = 2.0, outlier_floor_km: float = 1.0) -> np.ndarray:
     """Smoothed height of the surface above each landmark's local plane.
 
     Heights of the neighbouring points are averaged with a Gaussian kernel
-    (Nadaraya-Watson), after dropping points more than ``max(3 sigma, 1 km)`` from the
-    median height (sigma from the MAD). The centre is then pinned to the landmark itself:
+    (Nadaraya-Watson), after dropping points more than ``max(3 sigma, outlier_floor_km)``
+    from the median height (sigma from the MAD). The centre is then pinned to the landmark itself:
     the kernel estimate there is subtracted with the same Gaussian weight, so the grid
     passes through ``X`` while its surroundings are unchanged.
 
@@ -238,6 +239,8 @@ def height_grids(X, e, N, n, points, size: int, spacing_km: float,
         Grid spacing (km).
     bandwidth_km : float
         Kernel standard deviation (km).
+    outlier_floor_km : float
+        Smallest height-outlier threshold (km).
 
     Returns
     -------
@@ -257,7 +260,7 @@ def height_grids(X, e, N, n, points, size: int, spacing_km: float,
         d = points[idx] - X[i]
         a, b, h = d @ e[i], d @ N[i], d @ n[i]
         mad = 1.4826 * np.median(np.abs(h - np.median(h)))
-        keep = np.abs(h - np.median(h)) <= max(3 * mad, 1.0)
+        keep = np.abs(h - np.median(h)) <= max(3 * mad, outlier_floor_km)
         a, b, h = a[keep], b[keep], h[keep]
         w = np.exp(-((A[..., None] - a) ** 2 + (B[..., None] - b) ** 2) / (2 * bandwidth_km**2))
         H = (w @ h) / np.maximum(w.sum(axis=-1), 1e-12)
@@ -308,8 +311,9 @@ def build_templates(catalog_dir: str | Path, meta: pd.DataFrame, body: Body,
                     camera: FramingCamera, flip: str | None = None, size: int = 31,
                     views: int = 4, spacing_km: float | None = None,
                     max_emission_deg: float = 60.0, max_incidence_deg: float = 80.0,
-                    min_sun_separation_deg: float = 3.0, normal_radius_km: float = 12.0,
-                    bandwidth_km: float = 2.0, progress: bool = True) -> Templates:
+                    min_sun_separation_deg: float = 3.0, normal_radius_km: float | None = None,
+                    bandwidth_km: float | None = None, height_floor_km: float | None = None,
+                    progress: bool = True) -> Templates:
     """Build a maplet for every curated landmark of a catalog.
 
     Reference views are chosen among the catalog images that observed the landmark, with
@@ -337,15 +341,20 @@ def build_templates(catalog_dir: str | Path, meta: pd.DataFrame, body: Body,
     views : int
         Maximum number of reference views per landmark.
     spacing_km : float, optional
-        Grid spacing; defaults to the median ground sample distance of the curated landmarks.
+        Grid spacing ``s``; defaults to the median ground sample distance of the curated
+        landmarks (3 significant digits).
     max_emission_deg, max_incidence_deg : float
         Reference-view limits, relative to the local normal.
     min_sun_separation_deg : float
         Smallest Sun-direction difference that justifies another view.
-    normal_radius_km : float
-        Neighbourhood radius of the plane fit (:func:`local_frames`).
-    bandwidth_km : float
-        Height smoothing (:func:`height_grids`).
+    normal_radius_km : float, optional
+        Neighbourhood radius of the plane fit (:func:`local_frames`); default ``24 s``
+        (12 km was used for Vesta).
+    bandwidth_km : float, optional
+        Height smoothing (:func:`height_grids`); default ``4 s`` (2 km for Vesta).
+    height_floor_km : float, optional
+        Smallest height-outlier threshold (:func:`height_grids`); default ``2 s``
+        (1 km for Vesta).
     progress : bool
         Show a progress bar.
 
@@ -364,14 +373,18 @@ def build_templates(catalog_dir: str | Path, meta: pd.DataFrame, body: Body,
     if flip is None:
         summary = cat / "summary.json"
         flip = json.loads(summary.read_text()).get("image_flip", "none") if summary.exists() else "none"
-    s = float(spacing_km or round(float(np.median(cur.gsd_km)), 3))
-    M, c = size, (size - 1) / 2
+    s = float(spacing_km or float(f"{float(np.median(cur.gsd_km)):.3g}"))
+    M = size
+    normal_radius_km = 24 * s if normal_radius_km is None else normal_radius_km
+    bandwidth_km = 4 * s if bandwidth_km is None else bandwidth_km
+    height_floor_km = 2 * s if height_floor_km is None else height_floor_km
 
     good = lm[~lm.outlier.astype(bool) & lm.grade.isin(["A", "B"])]
     support = good[["x_km", "y_km", "z_km"]].to_numpy()
     X = cur[["x_km", "y_km", "z_km"]].to_numpy()
     e, N, n = local_frames(X, support, body.radii_km, radius_km=normal_radius_km)
-    H = height_grids(X, e, N, n, support, M, s, bandwidth_km=bandwidth_km)
+    H = height_grids(X, e, N, n, support, M, s, bandwidth_km=bandwidth_km,
+                     outlier_floor_km=height_floor_km)
     log.info("maplet frames and heights for %d landmarks (%d x %d at %.3f km)", len(X), M, M, s)
 
     # candidate views: (landmark, image) observations passing the angle and footprint tests
@@ -424,7 +437,7 @@ def build_templates(catalog_dir: str | Path, meta: pd.DataFrame, body: Body,
     groups = pd.Series(np.arange(len(chosen))).groupby(cimg[chosen[:, 2]]).indices
     for name, idx in tqdm(groups.items(), desc="templates", unit="image", disable=not progress):
         R, Cc, _, fit_path = poses[name]
-        img = apply_flip(load_fits(fit_path), flip)
+        img = apply_flip(load_image(fit_path), flip)
         dark = 0.02 * np.percentile(img, 99.5)
         l_, k_, r_ = chosen[idx].T
         P = _grid_points(X[l_], e[l_], N[l_], n[l_], H[l_], s)
@@ -553,7 +566,7 @@ def ncc_maps(regions: np.ndarray, templates: np.ndarray, masks: np.ndarray | Non
         the template with ``regions[k, dy:dy + T, dx:dx + T]``. NaN where the template or the
         window has no variance.
     """
-    m, W = regions.shape[0], regions.shape[-1]
+    W = regions.shape[-1]
     T = templates.shape[-1]
     valid = np.isfinite(templates) if masks is None else masks & np.isfinite(templates)
     w = valid.astype(np.float64)
@@ -670,17 +683,22 @@ def _rms(r: np.ndarray) -> float:
 
 
 def estimate_pose(X: np.ndarray, uv: np.ndarray, R0: np.ndarray, C0: np.ndarray,
-                  camera: FramingCamera, sigma_px: float = 0.3, estimate_position: bool = False,
+                  camera: FramingCamera, sigma_px: float | np.ndarray = 0.3,
+                  estimate_position: bool = False,
                   position_sigma_km: float | None = 10.0, k_sigma: float = 3.0,
-                  floor_px: float = 1.0, min_points: int = 6, rounds: int = 3) -> PoseFit:
+                  floor_px: float = 1.0, min_points: int = 6, rounds: int = 3,
+                  attitude_prior: tuple[np.ndarray, float] | None = None) -> PoseFit:
     """Fit an attitude (and optionally position) correction to landmark measurements.
 
     Minimises the pixel residuals, scaled by ``sigma_px``, with a soft-L1 loss; the position
     correction, if fitted, has a Gaussian prior of ``position_sigma_km`` (none when it is
     ``None``: a full 6-DOF solution, see :mod:`~asteroid_colmap.pose`). After each round,
-    measurements whose residual exceeds ``max(median + k_sigma * 1.4826 MAD, floor_px)`` are
-    dropped and the fit is repeated. The covariance is ``(J^T J)^-1`` scaled by the
-    a posteriori variance factor when it exceeds one.
+    measurements whose normalised residual ``z = |r| / sigma`` exceeds
+    ``max(median + k_sigma * 1.4826 MAD, floor_px / sigma)`` (statistics of ``z`` over the
+    inliers) are dropped and the fit is repeated; with one ``sigma`` for all, this is the
+    same test on ``|r|`` in pixels. A last plain (non-robust) least-squares fit on the inliers
+    gives the estimate and its covariance, ``(J^T J)^-1`` scaled by the a posteriori variance
+    factor when it exceeds one.
 
     Parameters
     ----------
@@ -692,8 +710,8 @@ def estimate_pose(X: np.ndarray, uv: np.ndarray, R0: np.ndarray, C0: np.ndarray,
         A priori attitude (body-fixed -> camera) and position (km).
     camera : FramingCamera
         Camera model.
-    sigma_px : float
-        Measurement noise (px).
+    sigma_px : float or numpy.ndarray
+        Measurement noise (px): one value, or ``(n,)`` per measurement (1-sigma per axis).
     estimate_position : bool
         Also fit a position correction.
     position_sigma_km : float or None
@@ -704,6 +722,10 @@ def estimate_pose(X: np.ndarray, uv: np.ndarray, R0: np.ndarray, C0: np.ndarray,
         Fewest inliers for a fit.
     rounds : int
         Fit/reject rounds.
+    attitude_prior : (numpy.ndarray, float), optional
+        ``(R_prior, sigma_rad)``: a Gaussian prior on the attitude, centred on the
+        body-fixed -> camera rotation ``R_prior`` (e.g. the star-tracker attitude) with a
+        1-sigma of ``sigma_rad`` about each camera axis.
 
     Returns
     -------
@@ -711,6 +733,7 @@ def estimate_pose(X: np.ndarray, uv: np.ndarray, R0: np.ndarray, C0: np.ndarray,
     """
     X, uv = np.asarray(X, float), np.asarray(uv, float)
     npar = 6 if estimate_position else 3
+    sig = np.broadcast_to(np.asarray(sigma_px, float), (len(X),))
 
     def pose(p):
         R = Rotation.from_rotvec(p[:3]).as_matrix() @ R0
@@ -723,10 +746,15 @@ def estimate_pose(X: np.ndarray, uv: np.ndarray, R0: np.ndarray, C0: np.ndarray,
     prior = estimate_position and position_sigma_km is not None
 
     def fun(p, keep):
-        r = ((project(p) - uv)[keep] / sigma_px).ravel()
-        return np.concatenate([r, p[3:6] / position_sigma_km]) if prior else r
+        r = ((project(p) - uv)[keep] / sig[keep, None]).ravel()
+        if prior:
+            r = np.concatenate([r, p[3:6] / position_sigma_km])
+        if attitude_prior is not None:
+            dR = Rotation.from_rotvec(p[:3]).as_matrix() @ R0 @ attitude_prior[0].T
+            r = np.concatenate([r, Rotation.from_matrix(dR).as_rotvec() / attitude_prior[1]])
+        return r
 
-    keep = np.isfinite(uv).all(axis=1)
+    keep = np.isfinite(uv).all(axis=1) & np.isfinite(sig) & (sig > 0)
     p = np.zeros(npar)
     if keep.sum() < min_points:
         return PoseFit(R0, C0, np.zeros(3), keep & False, float("nan"), float("nan"), success=False)
@@ -734,10 +762,10 @@ def estimate_pose(X: np.ndarray, uv: np.ndarray, R0: np.ndarray, C0: np.ndarray,
     for _ in range(rounds):
         sol = least_squares(fun, p, args=(keep,), loss="soft_l1", f_scale=3.0, x_scale="jac")
         p = sol.x
-        res = np.linalg.norm(project(p) - uv, axis=1)
-        med = np.median(res[keep])
-        thr = max(med + k_sigma * 1.4826 * np.median(np.abs(res[keep] - med)), floor_px)
-        new = np.isfinite(res) & (res <= thr)
+        z = np.linalg.norm(project(p) - uv, axis=1) / sig
+        med = np.median(z[keep])
+        thr = np.maximum(med + k_sigma * 1.4826 * np.median(np.abs(z[keep] - med)), floor_px / sig)
+        new = np.isfinite(z) & (z <= thr)
         if new.sum() < min_points:
             break
         if (new == keep).all():
@@ -745,20 +773,24 @@ def estimate_pose(X: np.ndarray, uv: np.ndarray, R0: np.ndarray, C0: np.ndarray,
         keep = new
         sol = least_squares(fun, p, args=(keep,), loss="soft_l1", f_scale=3.0, x_scale="jac")
         p = sol.x
+    # plain least squares on the inliers: an unbiased covariance, and priors that the
+    # robust loss would otherwise discount as outliers
+    sol = least_squares(fun, p, args=(keep,), x_scale="jac")
+    p = sol.x
     R, C = pose(p)
     r_post = (project(p) - uv)[keep]
     r_pre = (project(np.zeros(npar)) - uv)[keep]
     J = sol.jac
     dof = max(2 * keep.sum() - npar, 1)
-    vf = max(1.0, float(np.sum((r_post / sigma_px) ** 2)) / dof)
+    vf = max(1.0, float(np.sum((r_post / sig[keep, None]) ** 2)) / dof)
     try:
         cov = np.linalg.inv(J.T @ J) * vf
     except np.linalg.LinAlgError:
         cov = np.full((npar, npar), np.nan)
-    sig = np.sqrt(np.diag(cov))
+    sd = np.sqrt(np.diag(cov))
     return PoseFit(R, C, p[:3].copy(), keep, _rms(r_pre), _rms(r_post),
-                   sigma_rot_arcsec=sig[:3] * _ARCSEC,
-                   sigma_pos_km=sig[3:6] if estimate_position else np.full(3, np.nan),
+                   sigma_rot_arcsec=sd[:3] * _ARCSEC,
+                   sigma_pos_km=sd[3:6] if estimate_position else np.full(3, np.nan),
                    success=bool(keep.sum() >= min_points), covariance=cov)
 
 
@@ -795,15 +827,22 @@ class MatchOptions:
         Measurement noise for the pose fit (px).
     estimate_position : bool
         Fit a position correction too (weakly observable from far away).
-    position_sigma_km : float
-        Prior 1-sigma of the position correction.
+    position_sigma_km : float, optional
+        Prior 1-sigma of the position correction; default 0.25 % of the range (10 km was
+        used for Vesta).
     min_matches : int
         Fewest accepted matches for a pose fit.
-    occlusion_margin_km : float
+    occlusion_margin_km : float, optional
         A landmark counts as hidden when the ray from the camera meets the reference
-        ellipsoid this much before reaching it.
+        ellipsoid this much before reaching it; default a tenth of the mean body radius
+        (25 km was used for Vesta).
     batch : int
         Landmarks rendered at once (memory).
+    subpixel : str
+        ``"lsm"``: each NCC peak is measured again by least-squares matching of the rendered
+        template (shift, gain and offset; :func:`~asteroid_colmap.lsm.lsm`), which removes
+        the pixel-locking bias of the parabola; peaks where it fails keep the parabola
+        position. ``"parabola"``: the parabola only.
     """
     max_emission_deg: float = 70.0
     max_incidence_deg: float = 85.0
@@ -819,10 +858,11 @@ class MatchOptions:
     min_margin: float = 0.1
     sigma_px: float = 0.3
     estimate_position: bool = False
-    position_sigma_km: float = 10.0
+    position_sigma_km: float | None = None
     min_matches: int = 10
-    occlusion_margin_km: float = 25.0
+    occlusion_margin_km: float | None = None
     batch: int = 400
+    subpixel: str = "lsm"
 
 
 def visible_landmarks(t: Templates, R: np.ndarray, C: np.ndarray, sun: np.ndarray,
@@ -930,16 +970,17 @@ def template_size(t: Templates, gsd_km: float, largest: int = 25) -> int:
     return int(min(largest, 2 * np.floor(half_km / (gsd_km * np.sqrt(2))) + 1))
 
 
-def _measure(img, t, idx, view, R, C, camera, T, search, maplet_sigma, opt):
+def _measure(img, t, idx, view, R, C, camera, T, search, maplet_sigma, opt, spline=None):
     """Render, correlate and locate a set of landmarks around their predictions.
 
     Returns a dict of ``(m,)`` arrays: predicted ``u_pred``/``v_pred``, measured ``u``/``v``
     (NaN when the peak is on the window border or the window leaves the image), ``ncc``,
-    ``ncc_second`` and ``valid_fraction``.
+    ``ncc_second``, ``valid_fraction`` and ``lsm`` (1 where least-squares matching of
+    ``spline``, the same image, refined the position; see :attr:`MatchOptions.subpixel`).
     """
     m = len(idx)
     out = {k: np.full(m, np.nan) for k in ("u_pred", "v_pred", "u", "v", "ncc", "ncc_second",
-                                           "valid_fraction")}
+                                           "valid_fraction", "lsm")}
     if m == 0:
         return out
     uv = camera.project((t.X[idx] - C) @ R.T)
@@ -968,6 +1009,21 @@ def _measure(img, t, idx, view, R, C, camera, T, search, maplet_sigma, opt):
         out["ncc_second"][b] = np.where(good, pk["second"], np.nan)
         out["u"][b] = np.where(good, uv[b, 0] + pk["dx"] - search, np.nan)
         out["v"][b] = np.where(good, uv[b, 1] + pk["dy"] - search, np.nan)
+        if spline is not None:
+            out["lsm"][b] = 0.0
+            f = np.flatnonzero(good & np.isfinite(pk["dx"]))
+            if len(f):
+                # window centre of the zero-shift template, in COLMAP pixels
+                cu, cv = col0[b[f]] + h + 0.5, row0[b[f]] + h + 0.5
+                start = np.column_stack([cu + pk["dx"][f] - search, cv + pk["dy"][f] - search])
+                res = lsm(spline, np.where(valid[f], tmpl[f], np.nan).reshape(len(f), -1), start,
+                          opt=LSMOptions(half_px=h, affine=False, max_shift_px=1.0,
+                                         min_corr=opt.min_ncc))
+                k = res["ok"]
+                bf = b[f[k]]
+                out["u"][bf] = uv[bf, 0] + res["uv"][k, 0] - cu[k]
+                out["v"][bf] = uv[bf, 1] + res["uv"][k, 1] - cv[k]
+                out["lsm"][bf] = 1.0
     return out
 
 
@@ -1022,7 +1078,8 @@ def match_image(img: np.ndarray, row, t: Templates, body: Body, camera: FramingC
         ``u``/``v`` (NCC measurement, final pass), ``ncc``, ``ncc_second``, ``accepted``,
         ``inlier``, ``residual_u_px``/``residual_v_px`` (projection with the estimated pose
         minus measurement), ``emission_deg``, ``incidence_deg``, ``range_km``,
-        ``template_px`` and ``valid_fraction``.
+        ``template_px``, ``valid_fraction`` and ``lsm`` (position refined by least-squares
+        matching).
     info : dict
         Pose and statistics: ``R``, ``C`` (estimate), ``R0``, ``C0``, ``fit``
         (:class:`PoseFit`), ``num_visible``, ``num_searched``, ``num_accepted``,
@@ -1050,10 +1107,17 @@ def match_image(img: np.ndarray, row, t: Templates, body: Body, camera: FramingC
         work = ndimage.gaussian_filter(work, 0.5 * np.sqrt(ratio**2 - 1))
     elif ratio < 1:  # image coarser: blur the maplets
         maplet_sigma = 0.5 * np.sqrt(1 / ratio**2 - 1)
+    if opt.subpixel not in ("lsm", "parabola"):
+        raise ValueError(f"subpixel must be 'lsm' or 'parabola', not {opt.subpixel!r}")
+    spline = SplineImage(work) if opt.subpixel == "lsm" else None
+    occlusion = (0.1 * body.mean_radius_km if opt.occlusion_margin_km is None
+                 else opt.occlusion_margin_km)
+    pos_sigma = (2.5e-3 * float(np.linalg.norm(C0)) if opt.position_sigma_km is None
+                 else opt.position_sigma_km)
 
     vis = visible_landmarks(t, R0, C0, sun, camera, T // 2 + opt.search_px + 2,
                             opt.max_emission_deg, opt.max_incidence_deg, body.radii_km,
-                            opt.occlusion_margin_km)
+                            occlusion)
     view, sun_ang = choose_views(t, vis["idx"], sun, exclude_image)
     use = (view >= 0) & (sun_ang <= opt.max_sun_angle_deg)
     idx, view = vis["idx"][use], view[use]
@@ -1070,7 +1134,7 @@ def match_image(img: np.ndarray, row, t: Templates, body: Body, camera: FramingC
         score = t.view_contrast[idx[inner], view[inner]]
         pick = inner[_spread(uv[inner], score, opt.coarse_landmarks, camera.width, camera.height)]
         m1 = _measure(work, t, idx[pick], view[pick], R, C, camera, T, opt.coarse_search_px,
-                      maplet_sigma, opt)
+                      maplet_sigma, opt, spline)
         ok = _accepted(m1, opt)
         info["coarse_matches"] = int(ok.sum())
         if ok.sum() >= opt.min_matches:
@@ -1082,21 +1146,21 @@ def match_image(img: np.ndarray, row, t: Templates, body: Body, camera: FramingC
                 R = fit1.R
 
     # pass 2: every landmark, then a pose fit
-    m2 = _measure(work, t, idx, view, R, C, camera, T, opt.search_px, maplet_sigma, opt)
+    m2 = _measure(work, t, idx, view, R, C, camera, T, opt.search_px, maplet_sigma, opt, spline)
     ok2 = _accepted(m2, opt)
     fit = estimate_pose(t.X[idx][ok2], np.column_stack([m2["u"], m2["v"]])[ok2], R0, C0, camera,
                         sigma_px=opt.sigma_px, estimate_position=opt.estimate_position,
-                        position_sigma_km=opt.position_sigma_km, min_points=opt.min_matches)
+                        position_sigma_km=pos_sigma, min_points=opt.min_matches)
     meas, acc = m2, ok2
     if fit.success:
         # pass 3: render with the fitted pose, narrow search, fit again
         m3 = _measure(work, t, idx, view, fit.R, fit.C, camera, T, opt.refine_search_px,
-                      maplet_sigma, opt)
+                      maplet_sigma, opt, spline)
         with np.errstate(invalid="ignore"):
             ok3 = ok2 & np.isfinite(m3["u"]) & (m3["ncc"] >= opt.min_ncc)
         fit3 = estimate_pose(t.X[idx][ok3], np.column_stack([m3["u"], m3["v"]])[ok3], R0, C0,
                              camera, sigma_px=opt.sigma_px, estimate_position=opt.estimate_position,
-                             position_sigma_km=opt.position_sigma_km, min_points=opt.min_matches)
+                             position_sigma_km=pos_sigma, min_points=opt.min_matches)
         if fit3.success:
             fit, meas, acc = fit3, m3, ok3
 
@@ -1117,6 +1181,7 @@ def match_image(img: np.ndarray, row, t: Templates, body: Body, camera: FramingC
         "emission_deg": vis["emission_deg"][sel], "incidence_deg": vis["incidence_deg"][sel],
         "range_km": vis["range_km"][sel], "template_px": T,
         "valid_fraction": meas["valid_fraction"],
+        "lsm": meas["lsm"] == 1.0,
     })
     info.update(R=fit.R, C=fit.C, fit=fit, num_accepted=int(acc.sum()))
     return matches, info
@@ -1211,7 +1276,7 @@ def match_images(meta: pd.DataFrame, t: Templates, body: Body, camera: FramingCa
     for _, row in tqdm(meta.iterrows(), total=len(meta), desc="match", unit="image",
                        disable=not progress):
         name = row["image"]
-        img = apply_flip(load_fits(row["fit_path"]), flip)
+        img = apply_flip(load_image(row["fit_path"]), flip)
         try:
             mt, info = match_image(img, row, t, body, camera, opt,
                                    exclude_image=name if name in refs else None)
@@ -1269,6 +1334,8 @@ def summarize_matches(matches: pd.DataFrame, poses: pd.DataFrame, t: Templates,
         "num_inliers": int(len(inl)),
         "median_inliers_per_image": float(ok.num_inliers.median()) if len(ok) else 0.0,
         "median_ncc": float(inl.ncc.median()) if len(inl) else float("nan"),
+        "lsm_fraction_of_inliers": (float(inl.lsm.mean()) if len(inl) and "lsm" in inl.columns
+                                    else float("nan")),
         "median_residual_px": float(res.median()) if len(res) else float("nan"),
         "median_prefit_rms_px": float(ok.prefit_rms_px.median()) if len(ok) else float("nan"),
         "median_postfit_rms_px": float(ok.postfit_rms_px.median()) if len(ok) else float("nan"),

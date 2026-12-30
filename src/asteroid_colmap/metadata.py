@@ -8,6 +8,10 @@ Label conventions (verified on the Vesta RC3 labels):
   direction matches the boresight RA/Dec).
 * ``SUB_SPACECRAFT_LATITUDE/LONGITUDE`` are planetocentric, east-positive, in the Claudia
   double-prime frame.
+
+Metadata from SPICE (:mod:`~asteroid_colmap.ingest`) has the same columns plus the J2000 ->
+body-fixed rotation ``bf_qw..bf_qz``; :func:`body_rotation` prefers it to the rotation model
+of :class:`~asteroid_colmap.config.Body`.
 """
 
 from __future__ import annotations
@@ -21,6 +25,8 @@ import pandas as pd
 from .config import Body
 from .geometry import body_from_j2000, cart_to_latlonr, latlon_to_unit, quat_to_matrix
 from .pds import read_label
+
+BODY_QUAT = ("bf_qw", "bf_qx", "bf_qy", "bf_qz")
 
 _SCALARS = {
     "exposure_ms": "EXPOSURE_DURATION",
@@ -170,13 +176,44 @@ def load_metadata(path: Path) -> pd.DataFrame:
     return df
 
 
+def body_rotation(row, body: Body) -> np.ndarray:
+    """J2000 -> body-fixed rotation at the epoch of a metadata row.
+
+    Parameters
+    ----------
+    row : pandas.Series or dict
+        Metadata row with ``utc`` and, optionally, ``bf_qw..bf_qz``.
+    body : Body
+        Target body; its rotation model is used when the row has no finite ``bf_q*``.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``(3, 3)`` matrix; ``R @ v_j2000`` gives the body-fixed components of ``v``.
+
+    Raises
+    ------
+    ValueError
+        If the row has no ``bf_q*`` and the body's rotation model is only a placeholder
+        (:attr:`~asteroid_colmap.config.Body.rotation_is_approximate`).
+    """
+    q = [row.get(k) if hasattr(row, "get") else None for k in BODY_QUAT]
+    if all(v is not None for v in q) and np.all(np.isfinite(np.asarray(q, float))):
+        return quat_to_matrix(np.asarray(q, float))
+    if body.rotation_is_approximate:
+        raise ValueError(f"{body.name} has no usable rotation model: metadata need the "
+                         "bf_qw..bf_qz columns from SPICE (asteroid-colmap ingest)")
+    return body_from_j2000(body, dt.datetime.fromisoformat(str(row["utc"])))
+
+
 def label_geometry(row, body: Body) -> dict[str, np.ndarray]:
     """Body-fixed geometry of one metadata row.
 
     Parameters
     ----------
     row : pandas.Series or dict
-        Metadata row with ``utc``, ``qw..qz``, ``sc2tgt_*_km`` and ``sc2sun_*_km``.
+        Metadata row with ``utc``, ``qw..qz``, ``sc2tgt_*_km``, ``sc2sun_*_km`` and,
+        optionally, ``bf_qw..bf_qz`` (see :func:`body_rotation`).
     body : Body
         Target body (rotation model).
 
@@ -187,8 +224,7 @@ def label_geometry(row, body: Body) -> dict[str, np.ndarray]:
         ``sc_bf``: ``(3,)`` spacecraft position (km).
         ``sun_bf``: ``(3,)`` unit vector from the body centre to the Sun.
     """
-    utc = dt.datetime.fromisoformat(str(row["utc"]))
-    R_bf = body_from_j2000(body, utc)
+    R_bf = body_rotation(row, body)
     R_cam = quat_to_matrix([row["qw"], row["qx"], row["qy"], row["qz"]])
     tgt = np.array([row["sc2tgt_x_km"], row["sc2tgt_y_km"], row["sc2tgt_z_km"]])
     sun = np.array([row["sc2sun_x_km"], row["sc2sun_y_km"], row["sc2sun_z_km"]]) - tgt

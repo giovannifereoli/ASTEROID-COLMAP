@@ -24,6 +24,7 @@ from .geometry import cart_to_latlonr, ellipsoid_radius
 from .georef import Similarity
 from .metadata import label_geometry
 from .model_io import SparseModel
+from .preprocess import stored_index
 
 log = logging.getLogger(__name__)
 
@@ -102,7 +103,9 @@ def pixel_frames(u, v, flip: str, camera: FramingCamera) -> dict[str, np.ndarray
     u, v : array_like
         COLMAP pixel coordinates (pixel centres at +0.5).
     flip : str
-        Flip that was applied to the FITS arrays in :func:`~asteroid_colmap.preprocess.prepare`.
+        Flip that was applied to the image arrays in
+        :func:`~asteroid_colmap.preprocess.prepare` (any of
+        :data:`~asteroid_colmap.preprocess.ALL_FLIPS`).
     camera : FramingCamera
         Supplies the image size.
 
@@ -110,11 +113,10 @@ def pixel_frames(u, v, flip: str, camera: FramingCamera) -> dict[str, np.ndarray
     -------
     dict of numpy.ndarray
         ``sample_ik``, ``line_ik``: 0-based IK sample and line (the PNG axes).
-        ``fits_col``, ``fits_row``: 0-based column and row of the FITS array as stored.
+        ``fits_col``, ``fits_row``: 0-based column and row of the image array as stored.
     """
     s, l = np.asarray(u) - 0.5, np.asarray(v) - 0.5
-    col = (camera.width - 1) - s if flip in ("lr", "rot180") else s
-    row = (camera.height - 1) - l if flip in ("ud", "rot180") else l
+    row, col = stored_index(l, s, flip, (camera.height, camera.width))
     return {"sample_ik": s, "line_ik": l, "fits_col": col, "fits_row": row}
 
 
@@ -198,9 +200,9 @@ def build_catalog(
     camera: FramingCamera,
     flip: str,
     min_track: int = 3,
-    max_abs_height_km: float = 60.0,
-    curated_spacing_km: float = 10.0,
-) -> dict[str, pd.DataFrame]:
+    max_abs_height_km: float | None = None,
+    curated_spacing_km: float | None = None,
+) -> dict:
     """Turn a georeferenced COLMAP model into the landmark catalog tables.
 
     Each point keeps one observation per image (:func:`one_observation_per_image`).
@@ -227,14 +229,16 @@ def build_catalog(
         Flip applied in the prepare step, for the FITS pixel frame.
     min_track : int
         Minimum track length of a landmark.
-    max_abs_height_km : float
-        Height above the ellipsoid beyond which a landmark is an outlier (km).
-    curated_spacing_km : float
-        Cell size of the curated subset (km).
+    max_abs_height_km : float, optional
+        Height above the ellipsoid beyond which a landmark is an outlier (km); by default a
+        quarter of the mean body radius (60 km was used for Vesta).
+    curated_spacing_km : float, optional
+        Cell size of the curated subset (km); by default 20 times the median ground sample
+        distance of the A/B landmarks, rounded to 2 significant digits (10 km for Vesta).
 
     Returns
     -------
-    dict of pandas.DataFrame
+    dict
         ``landmarks``: ``landmark_id``, ``colmap_point_id``, ``x/y/z_km``, ``lat_deg``,
         ``lon_deg``, ``radius_km``, ``ellipsoid_radius_km``, ``height_km``,
         ``track_length``, ``reproj_error_px``, ``max_tri_angle_deg``, ``mean_range_km``,
@@ -243,6 +247,8 @@ def build_catalog(
         by ``track * min(angle, 30 deg) / max(error, 0.2 px)``, same columns.
         ``observations``: see :func:`_observations`.
         ``cameras``: see :func:`_cameras`.
+        ``settings``: dict of the ``min_track``, ``max_abs_height_km`` and
+        ``curated_spacing_km`` used.
     """
     points, observations = one_observation_per_image(model, camera)
     pts = points[points.track_length >= min_track].reset_index(drop=True)
@@ -268,6 +274,8 @@ def build_catalog(
         "gray": np.round(pts[["r", "g", "b"]].mean(axis=1)).astype(int),
     })
     lm["grade"] = grade(lm.track_length.to_numpy(), tri, lm.reproj_error_px.to_numpy())
+    if max_abs_height_km is None:
+        max_abs_height_km = _round_sig(0.25 * body.mean_radius_km)
     lm["outlier"] = lm.height_km.abs() > max_abs_height_km
     lm = lm.sort_values(["outlier", "grade", "track_length", "reproj_error_px"],
                         ascending=[True, True, False, True]).reset_index(drop=True)
@@ -275,6 +283,10 @@ def build_catalog(
 
     # curated subset: best-scoring A/B landmark in each equal-area cell
     good = lm[~lm.outlier & lm.grade.isin(["A", "B"])].copy()
+    if curated_spacing_km is None:
+        gsd = good.gsd_km if len(good) else lm.gsd_km
+        curated_spacing_km = _round_sig(20.0 * float(np.median(gsd))) if len(gsd) else 1.0
+        log.info("curated spacing %.4g km (20 x the median landmark GSD)", curated_spacing_km)
     good["cell"] = equal_area_cells(good.lat_deg, good.lon_deg, curated_spacing_km,
                                     float(np.mean(body.radii_km)))
     good["score"] = (good.track_length * np.minimum(good.max_tri_angle_deg, 30.0)
@@ -285,7 +297,15 @@ def build_catalog(
 
     observations = _observations(obs, lm, X_sfm, pts, images, meta, body, camera, flip)
     cameras = _cameras(meta, per_image, observations)
-    return {"landmarks": lm, "curated": curated, "observations": observations, "cameras": cameras}
+    settings = {"min_track": int(min_track), "max_abs_height_km": float(max_abs_height_km),
+                "curated_spacing_km": float(curated_spacing_km)}
+    return {"landmarks": lm, "curated": curated, "observations": observations, "cameras": cameras,
+            "settings": settings}
+
+
+def _round_sig(x: float, digits: int = 2) -> float:
+    """``x`` rounded to ``digits`` significant digits (0 stays 0)."""
+    return float(f"{x:.{digits}g}") if x else 0.0
 
 
 def _observations(obs, lm, X_sfm, pts, images, meta, body, camera, flip) -> pd.DataFrame:
@@ -405,14 +425,14 @@ def summarize(cat: dict[str, pd.DataFrame], align: dict, sim: Similarity, recon:
     prep : dict
         Output of :func:`~asteroid_colmap.preprocess.prepare`.
     curated_spacing_km : float, optional
-        Recorded as is.
+        Recorded as is; defaults to the one in ``cat["settings"]``.
 
     Returns
     -------
     dict
         ``num_input_images``, ``num_registered_images``, ``registered_by_sequence``,
         ``num_landmarks``, ``num_curated_landmarks``, ``curated_spacing_km``,
-        ``num_outliers``, ``grades``, ``num_observations``; medians over non-outliers
+        ``max_abs_height_km``, ``num_outliers``, ``grades``, ``num_observations``; medians over non-outliers
         ``median_track_length``, ``median_reproj_error_px``, ``median_tri_angle_deg``;
         ``height_km_p05_p50_p95``, ``lat_range_deg``,
         ``label_pointing_offset_median_px`` (median ``label_offset_px``),
@@ -421,6 +441,9 @@ def summarize(cat: dict[str, pd.DataFrame], align: dict, sim: Similarity, recon:
         ``image_flip``, ``colmap`` and ``selected_model``.
     """
     lm, cams, obs = cat["landmarks"], cat["cameras"], cat["observations"]
+    settings = cat.get("settings", {})
+    if curated_spacing_km is None:
+        curated_spacing_km = settings.get("curated_spacing_km")
     good = lm[~lm.outlier]
     return {
         "num_input_images": int(len(cams)),
@@ -429,6 +452,7 @@ def summarize(cat: dict[str, pd.DataFrame], align: dict, sim: Similarity, recon:
         "num_landmarks": int(len(lm)),
         "num_curated_landmarks": int(len(cat["curated"])),
         "curated_spacing_km": curated_spacing_km,
+        "max_abs_height_km": settings.get("max_abs_height_km"),
         "num_outliers": int(lm.outlier.sum()),
         "grades": lm.grade.value_counts().sort_index().astype(int).to_dict(),
         "num_observations": int(len(obs)),

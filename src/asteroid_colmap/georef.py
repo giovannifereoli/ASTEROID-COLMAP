@@ -165,7 +165,8 @@ def position_components(C_est: np.ndarray, C_ref: np.ndarray) -> np.ndarray:
     return np.stack([local_axes(c) @ d for c, d in zip(C_ref, C_est - C_ref)])
 
 
-def georeference(model: SparseModel, meta: pd.DataFrame, body: Body, camera: FramingCamera):
+def georeference(model: SparseModel, meta: pd.DataFrame, body: Body, camera: FramingCamera,
+                 floor_km: float | None = None):
     """Tie a COLMAP model to the body-fixed frame and check it against the label attitudes.
 
     A robust similarity (:func:`robust_similarity`) is fitted between the COLMAP camera
@@ -183,6 +184,9 @@ def georeference(model: SparseModel, meta: pd.DataFrame, body: Body, camera: Fra
         Target body (rotation model).
     camera : FramingCamera
         Camera model, for the boresight offsets in pixels.
+    floor_km : float, optional
+        Smallest outlier threshold of the similarity fit (km); by default 2e-4 of the median
+        camera range (1 km was used for Vesta at 5200 km).
 
     Returns
     -------
@@ -199,7 +203,8 @@ def georeference(model: SparseModel, meta: pd.DataFrame, body: Body, camera: Fra
         ``boresight_dv_px``, ``twist_deg``, and ``sequence``, ``utc`` and ``range_km``
         from ``meta``.
     summary : dict
-        ``num_aligned_images``, ``num_used_in_fit``, ``scale_km_per_unit``,
+        ``num_aligned_images``, ``num_used_in_fit``, ``outlier_floor_km``,
+        ``scale_km_per_unit``,
         ``position_rms_km``, ``position_range_rms_km`` and ``position_lateral_rms_km``
         (inliers only), ``position_max_km``, ``attitude_median_deg``,
         ``attitude_max_deg``, ``boresight_median_px`` and ``mirrored_or_reversed``.
@@ -216,7 +221,9 @@ def georeference(model: SparseModel, meta: pd.DataFrame, body: Body, camera: Fra
     geo = [label_geometry(lookup.loc[n], body) for n in images["name"]]
     C_sfm = np.stack(images["center"].to_numpy())
     C_lab = np.stack([g["sc_bf"] for g in geo])
-    sim, res, keep = robust_similarity(C_sfm, C_lab)
+    if floor_km is None:
+        floor_km = 2e-4 * float(np.median(np.linalg.norm(C_lab, axis=1)))
+    sim, res, keep = robust_similarity(C_sfm, C_lab, floor=floor_km)
     split = position_components(sim.apply(C_sfm), C_lab)
 
     rows = []
@@ -245,6 +252,7 @@ def georeference(model: SparseModel, meta: pd.DataFrame, body: Body, camera: Fra
     summary = {
         "num_aligned_images": int(len(images)),
         "num_used_in_fit": int(keep.sum()),
+        "outlier_floor_km": float(floor_km),
         "scale_km_per_unit": sim.scale,
         "position_rms_km": rms(res),
         "position_range_rms_km": rms(split[:, 0]),
