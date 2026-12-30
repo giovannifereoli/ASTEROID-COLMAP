@@ -683,17 +683,22 @@ def _rms(r: np.ndarray) -> float:
 
 
 def estimate_pose(X: np.ndarray, uv: np.ndarray, R0: np.ndarray, C0: np.ndarray,
-                  camera: FramingCamera, sigma_px: float = 0.3, estimate_position: bool = False,
+                  camera: FramingCamera, sigma_px: float | np.ndarray = 0.3,
+                  estimate_position: bool = False,
                   position_sigma_km: float | None = 10.0, k_sigma: float = 3.0,
-                  floor_px: float = 1.0, min_points: int = 6, rounds: int = 3) -> PoseFit:
+                  floor_px: float = 1.0, min_points: int = 6, rounds: int = 3,
+                  attitude_prior: tuple[np.ndarray, float] | None = None) -> PoseFit:
     """Fit an attitude (and optionally position) correction to landmark measurements.
 
     Minimises the pixel residuals, scaled by ``sigma_px``, with a soft-L1 loss; the position
     correction, if fitted, has a Gaussian prior of ``position_sigma_km`` (none when it is
     ``None``: a full 6-DOF solution, see :mod:`~asteroid_colmap.pose`). After each round,
-    measurements whose residual exceeds ``max(median + k_sigma * 1.4826 MAD, floor_px)`` are
-    dropped and the fit is repeated. The covariance is ``(J^T J)^-1`` scaled by the
-    a posteriori variance factor when it exceeds one.
+    measurements whose normalised residual ``z = |r| / sigma`` exceeds
+    ``max(median + k_sigma * 1.4826 MAD, floor_px / sigma)`` (statistics of ``z`` over the
+    inliers) are dropped and the fit is repeated; with one ``sigma`` for all, this is the
+    same test on ``|r|`` in pixels. A last plain (non-robust) least-squares fit on the inliers
+    gives the estimate and its covariance, ``(J^T J)^-1`` scaled by the a posteriori variance
+    factor when it exceeds one.
 
     Parameters
     ----------
@@ -705,8 +710,8 @@ def estimate_pose(X: np.ndarray, uv: np.ndarray, R0: np.ndarray, C0: np.ndarray,
         A priori attitude (body-fixed -> camera) and position (km).
     camera : FramingCamera
         Camera model.
-    sigma_px : float
-        Measurement noise (px).
+    sigma_px : float or numpy.ndarray
+        Measurement noise (px): one value, or ``(n,)`` per measurement (1-sigma per axis).
     estimate_position : bool
         Also fit a position correction.
     position_sigma_km : float or None
@@ -717,6 +722,10 @@ def estimate_pose(X: np.ndarray, uv: np.ndarray, R0: np.ndarray, C0: np.ndarray,
         Fewest inliers for a fit.
     rounds : int
         Fit/reject rounds.
+    attitude_prior : (numpy.ndarray, float), optional
+        ``(R_prior, sigma_rad)``: a Gaussian prior on the attitude, centred on the
+        body-fixed -> camera rotation ``R_prior`` (e.g. the star-tracker attitude) with a
+        1-sigma of ``sigma_rad`` about each camera axis.
 
     Returns
     -------
@@ -724,6 +733,7 @@ def estimate_pose(X: np.ndarray, uv: np.ndarray, R0: np.ndarray, C0: np.ndarray,
     """
     X, uv = np.asarray(X, float), np.asarray(uv, float)
     npar = 6 if estimate_position else 3
+    sig = np.broadcast_to(np.asarray(sigma_px, float), (len(X),))
 
     def pose(p):
         R = Rotation.from_rotvec(p[:3]).as_matrix() @ R0
@@ -736,10 +746,15 @@ def estimate_pose(X: np.ndarray, uv: np.ndarray, R0: np.ndarray, C0: np.ndarray,
     prior = estimate_position and position_sigma_km is not None
 
     def fun(p, keep):
-        r = ((project(p) - uv)[keep] / sigma_px).ravel()
-        return np.concatenate([r, p[3:6] / position_sigma_km]) if prior else r
+        r = ((project(p) - uv)[keep] / sig[keep, None]).ravel()
+        if prior:
+            r = np.concatenate([r, p[3:6] / position_sigma_km])
+        if attitude_prior is not None:
+            dR = Rotation.from_rotvec(p[:3]).as_matrix() @ R0 @ attitude_prior[0].T
+            r = np.concatenate([r, Rotation.from_matrix(dR).as_rotvec() / attitude_prior[1]])
+        return r
 
-    keep = np.isfinite(uv).all(axis=1)
+    keep = np.isfinite(uv).all(axis=1) & np.isfinite(sig) & (sig > 0)
     p = np.zeros(npar)
     if keep.sum() < min_points:
         return PoseFit(R0, C0, np.zeros(3), keep & False, float("nan"), float("nan"), success=False)
@@ -747,10 +762,10 @@ def estimate_pose(X: np.ndarray, uv: np.ndarray, R0: np.ndarray, C0: np.ndarray,
     for _ in range(rounds):
         sol = least_squares(fun, p, args=(keep,), loss="soft_l1", f_scale=3.0, x_scale="jac")
         p = sol.x
-        res = np.linalg.norm(project(p) - uv, axis=1)
-        med = np.median(res[keep])
-        thr = max(med + k_sigma * 1.4826 * np.median(np.abs(res[keep] - med)), floor_px)
-        new = np.isfinite(res) & (res <= thr)
+        z = np.linalg.norm(project(p) - uv, axis=1) / sig
+        med = np.median(z[keep])
+        thr = np.maximum(med + k_sigma * 1.4826 * np.median(np.abs(z[keep] - med)), floor_px / sig)
+        new = np.isfinite(z) & (z <= thr)
         if new.sum() < min_points:
             break
         if (new == keep).all():
@@ -758,20 +773,24 @@ def estimate_pose(X: np.ndarray, uv: np.ndarray, R0: np.ndarray, C0: np.ndarray,
         keep = new
         sol = least_squares(fun, p, args=(keep,), loss="soft_l1", f_scale=3.0, x_scale="jac")
         p = sol.x
+    # plain least squares on the inliers: an unbiased covariance, and priors that the
+    # robust loss would otherwise discount as outliers
+    sol = least_squares(fun, p, args=(keep,), x_scale="jac")
+    p = sol.x
     R, C = pose(p)
     r_post = (project(p) - uv)[keep]
     r_pre = (project(np.zeros(npar)) - uv)[keep]
     J = sol.jac
     dof = max(2 * keep.sum() - npar, 1)
-    vf = max(1.0, float(np.sum((r_post / sigma_px) ** 2)) / dof)
+    vf = max(1.0, float(np.sum((r_post / sig[keep, None]) ** 2)) / dof)
     try:
         cov = np.linalg.inv(J.T @ J) * vf
     except np.linalg.LinAlgError:
         cov = np.full((npar, npar), np.nan)
-    sig = np.sqrt(np.diag(cov))
+    sd = np.sqrt(np.diag(cov))
     return PoseFit(R, C, p[:3].copy(), keep, _rms(r_pre), _rms(r_post),
-                   sigma_rot_arcsec=sig[:3] * _ARCSEC,
-                   sigma_pos_km=sig[3:6] if estimate_position else np.full(3, np.nan),
+                   sigma_rot_arcsec=sd[:3] * _ARCSEC,
+                   sigma_pos_km=sd[3:6] if estimate_position else np.full(3, np.nan),
                    success=bool(keep.sum() >= min_points), covariance=cov)
 
 

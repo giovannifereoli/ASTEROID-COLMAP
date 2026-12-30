@@ -135,13 +135,18 @@ These options are the most useful (`asteroid-colmap <step> -h` lists the rest):
 | `--name NAME` | match, pose | run folder under `work/navigation/` |
 | `--min-ncc 0.8`, `--search 6`, `--coarse-search 20` | match | acceptance threshold, and search half-widths in pixels |
 | `--estimate-position` | match | let the attitude fit move the position too (weak at these ranges; `pose` estimates it properly) |
+| `--noise-model ncc\|fixed` | pose | weight each match by the noise measured for its NCC peak (default), or give every match `--sigma` |
+| `--sigma 0.3` | pose | pixel σ of the first pass, and of every match with `--noise-model fixed` |
+| `--dedup 4` | pose | drop matches within this many pixels of a match with a higher NCC peak (0 keeps all) |
+| `--attitude-prior ARCSEC` | pose | tie the attitude to the label's with this 1σ (off by default; the pose then no longer comes from the images alone) |
+| `--no-consider` | pose | leave the landmark map's error out of the covariance |
 | `--degree 2` | pose | polynomial degree of the smoothed arc |
 
 On an Apple-silicon laptop with CPU-only COLMAP, feature extraction takes 0.8 min, matching 3.1 min, and
 mapping 30 s in label-poses mode or 3.8 min in incremental mode. A workspace takes about 1 GB: the raw
 FITS are 540 MB, the COLMAP database 190 MB, and the catalog 150 MB, most of it `observations.csv`.
-Navigation adds about 10 s for the maplets, about 1.4 images/s for matching and a few seconds for
-`pose`. The maplets take 74 MB, the OPNAV_022 download 60 MB, and `matches.csv` 8 MB for OPNAV_022
+Navigation adds about 10 s for the maplets, about 1.4 images/s for matching and 0.2 s per image for
+`pose` (two passes). The maplets take 74 MB, the OPNAV_022 download 60 MB, and `matches.csv` 8 MB for OPNAV_022
 and 98 MB for the 130 catalog images.
 
 ## Pipeline
@@ -354,16 +359,38 @@ the reconstruction.
    The position is held at the label's. The result is a pixel measurement of every matched
    landmark and a corrected attitude for each image, with its covariance.
 3. **`pose`** estimates the full pose, position and attitude, from the matches alone:
-   1. POSIT inside RANSAC (12-point samples, 2 px threshold) gives a starting pose without the
+   1. Matches closer than 4 px to a match with a higher NCC peak are dropped. Their 31-px
+      templates overlap almost entirely, so their errors are nearly the same and counting both
+      would shrink the covariance for nothing. This removes 0.1 % (OPNAV_022) to 0.9 % (catalog)
+      of the matches.
+   2. POSIT inside RANSAC (12-point samples, 2 px threshold) gives a starting pose without the
       label and rejects wrong matches.
-   2. A robust least-squares fit of the six parameters, with σ = 0.3 px per measurement, gives the
-      pose and its 6 × 6 covariance. When the post-fit χ²/dof exceeds 1, the covariance is scaled
-      up by it.
-   3. A weighted polynomial through each sequence's positions in J2000 (degree 2 by default) gives
+   3. A robust least-squares fit of the six parameters gives the pose and its 6 × 6 covariance.
+      The noise of a match depends strongly on its NCC peak: in the post-fit residuals, 0.35 px
+      (catalog) to 0.49 px (OPNAV_022) per axis at NCC 0.83, and 0.05–0.10 px above 0.99. So every
+      image is solved twice. The first pass gives every match σ = 0.3 px. Its residuals, binned
+      by NCC (1.4826 × MAD per bin, made to decrease with NCC), give a noise table for the run,
+      and the second pass weights each match with the σ of its NCC peak. Outliers are cut at
+      3σ of the normalised residual, and a last plain least-squares pass on the inliers gives
+      the estimate and the covariance. When the post-fit χ²/dof exceeds 1, the covariance is
+      scaled up by it.
+   4. The covariance of step 3 is *formal*: it knows only the pixel noise, and it shrinks as
+      the number of matches grows. A pose solved on the landmark map is relative to that map,
+      and an error of the map leaves no trace in the residuals. The *considered* covariance
+      adds that error. Its size is read where the map was made: the second moment of the
+      catalog's own COLMAP poses about their label poses (48″, 44″ and 26″ about the camera
+      x, y and z axes, 0.87, 0.81 and 0.84 km along x, y and z). It is added in the camera
+      frame of each pose, without cross terms between attitude and position (see
+      [Consistency with the covariance](#consistency-with-the-covariance)).
+   5. A weighted polynomial through each sequence's positions in J2000 (degree 2 by default) gives
       a smoothed arc. Its χ²/dof tests whether the formal covariances match the scatter.
 
    Each pose is compared with the label pose, with the attitude-only fit of `match`, and, for the
-   catalog images, with the COLMAP pose.
+   catalog images, with the COLMAP pose. Against the label and COLMAP, the position error is
+   also given in the RTN frame of the label trajectory (radial, transverse, normal), the attitude
+   error as 3-2-1 Euler angles about the camera axes, and the normalised estimation error squared
+   (NEES) of each against the full 6 × 6 covariance, formal and considered (see
+   [Consistency with the covariance](#consistency-with-the-covariance)).
 
 The matching searches around the label prediction, so it needs an a priori pose. The pose
 solution does not.
@@ -388,38 +415,124 @@ Two runs are committed in [examples/vesta_rc3/navigation/](examples/vesta_rc3/na
 | RMS at the label pose → after the attitude fit | 4.63 → 0.313 px | 1.84 → 0.274 px |
 | attitude correction (median) | 91″ (4.6 px) | 41″ (1.8 px) |
 | corrected attitude vs COLMAP: landmark reprojection | – | 0.058 px median, 0.115 px max |
-| relative pose: RMS | 0.290 px | 0.270 px |
-| relative pose: 1σ range / east / north (median) | 0.09 / 0.34 / 0.34 km | 0.14 / 0.49 / 0.50 km |
-| relative pose: body-centre pixel 1σ (max) | 0.08 px | 0.07 px |
-| estimate − label, RMS range / east / north | 0.89 / 1.72 / 2.17 km | 0.91 / 0.64 / 1.66 km |
-| estimate − COLMAP, RMS range / east / north | – | 0.47 / 0.56 / 0.96 km |
-| attitude − label / − COLMAP (median) | 213″ / – | 64″ / 40″ |
-| smoothed arc: χ²/dof (degree 2) | 0.84 | RC3 2.28, RC3B 4.31 |
+| relative pose: duplicates dropped / inliers per image (median) | 15 / 1,041 | 1,785 / 1,316 |
+| relative pose: RMS / median σ of a match (NCC noise model) | 0.329 / 0.112 px | 0.254 / 0.092 px |
+| relative pose: formal 1σ range / east / north (median) | 0.04 / 0.18 / 0.18 km | 0.04 / 0.13 / 0.13 km |
+| relative pose: formal 1σ about camera x / y / z (median) | 9.8″ / 9.8″ / 2.2″ | 5.0″ / 5.2″ / 1.4″ |
+| relative pose: considered 1σ radial / transverse / normal (median) | 0.84 / 0.94 / 0.77 km | 0.84 / 0.92 / 0.77 km |
+| relative pose: considered 1σ about camera x / y / z (median) | 49″ / 45″ / 26″ | 48″ / 45″ / 26″ |
+| relative pose: body-centre pixel 1σ (max) | 0.05 px | 0.03 px |
+| estimate − label, RMS range / east / north | 0.95 / 1.21 / 1.93 km | 0.80 / 0.54 / 1.01 km |
+| estimate − COLMAP, RMS range / east / north | – | 0.19 / 0.28 / 0.33 km |
+| attitude − label / − COLMAP (median) | 181″ / – | 53″ / 15″ |
+| smoothed arc: χ²/dof (degree 2) | 1.7 | RC3 25, RC3B 26 |
+
+The RMS is the plain RMS of the inliers' residuals. It is larger than the σ of a typical match
+because the matches with a low NCC peak, which the fit weights down, are kept as long as they
+are within 3σ of their own noise.
 
 **What is well determined.** The range comes from the apparent size of the landmark pattern, and is
-the best-determined direction: about 0.1 km at 4,000–5,500 km. Sideways, a small shift of the
-camera looks almost like a small rotation, and only the depth relief of the visible surface
+the best-determined direction: 0.04 km formal 1σ at 4,000–5,500 km. Sideways, a small shift of
+the camera looks almost like a small rotation, and only the depth relief of the visible surface
 separates the two. So the east and north 1σ are 3–4 times larger, and the lateral error trades
 against the attitude error. This is the same weak mode as in the catalog's alignment (see
 [Accuracy and caveats](#accuracy-and-caveats)). The pixel where the body centre appears
-(`target_u_px`, `target_v_px`) stays well determined, to better than 0.1 px.
+(`target_u_px`, `target_v_px`) stays well determined, to 0.05 px.
+
+**What the noise model changed.** Before the NCC noise model, every match had σ = 0.3 px and the
+outlier cut was at least 1 px, which kept matches up to about 10σ of the best ones. With the
+matches weighted by their NCC peak, the catalog estimate moved closer to COLMAP in every
+direction (RMS range / east / north 0.47 / 0.56 / 0.96 → 0.19 / 0.28 / 0.33 km, attitude 40″ →
+15″), and to the label in north (1.66 → 1.01 km); OPNAV_022 moved closer to the label east and
+north (1.72 / 2.17 → 1.21 / 1.93 km). Dropping duplicate matches changes almost nothing here, but
+it costs nothing and protects against denser catalogs.
 
 **Reading the comparisons.**
 
-* **Against the label.** The estimates differ from the label by about 2–3 km (median per run). The
-  label pose fits the measured landmarks 3–18 times worse than the estimate, so these differences
-  are mostly label error.
-* **Against COLMAP.** The two agree to 0.5 km in range and 0.6–1.0 km sideways, with a median
-  attitude difference of 40″. The sideways part is the weak mode.
-* **The χ²/dof of the arc.** For OPNAV_022, over 1.2 hours, the χ²/dof is 0.8, so the formal
-  covariances match the scatter. RC3 and RC3B each last 5.25 hours, about one Vesta rotation. Their
-  χ²/dof is 2.3 and 4.3 with a quadratic arc, and falls to 0.7 and 0.6 with a degree-8 arc. Over
-  5 hours the spacecraft's path is close to a straight line, so the higher-degree terms are not
-  following the spacecraft. They absorb an error in the estimates that changes smoothly as
-  different sides of Vesta come into view, most likely from the catalog itself. In the range and
-  north directions the arc residuals are about twice the single-image 1σ; east is close to 1σ.
-  Over a full rotation, double the range and north 1σ. The smoothed arc's 1σ in
-  `trajectory.csv` is formal: multiply it by √(χ²/dof).
+* **Against the label.** The estimates differ from the label by about 1–2 km (RMS per direction).
+  The label pose fits the measured landmarks 7–14 times worse than the estimate (1.8 and 4.6 px
+  RMS), so these differences are mostly label error.
+* **Against COLMAP.** The two agree to 0.2 km in range and 0.3 km sideways, with a median
+  attitude difference of 15″. They share the same landmark map, so they share its error, and
+  this agreement says nothing about the map.
+* **The χ²/dof of the arc.** For OPNAV_022, over 1.2 hours, the χ²/dof is 1.7 with a quadratic
+  arc and 0.7 with a quartic one. RC3 and RC3B each last 5.25 hours, about one Vesta rotation.
+  Their χ²/dof is 25 with a quadratic arc and still 7 and 4 with a degree-8 arc: the residuals
+  about the arc, 0.20, 0.37 and 0.85 km RMS in range, east and north, are 5–6 times the formal
+  1σ. Over 5 hours the spacecraft's path is close to a straight line, so this is an error in the
+  estimates that changes smoothly as different sides of Vesta come into view: the error of the
+  landmark map, which the formal covariance leaves out and the considered one includes. The
+  smoothed arc's 1σ in `trajectory.csv` is formal: multiply it by √(χ²/dof), or use the
+  considered 1σ of the single images.
+
+#### Consistency with the covariance
+
+Figure `06_pose_errors` plots each pose minus the references in RTN (R from the body centre to
+the label position, N along the angular momentum of the label trajectory in J2000, T = N × R)
+and as 3-2-1 Euler angles about the camera x, y and z (boresight) axes, inside the estimate's
+±3σ: formal (dark band) and considered (light band). Its bottom row is the NEES, e′ P⁻¹ e, of
+the position (3 dof), the attitude (3 dof) and both together (6 dof, with the
+cross-covariance), against the considered covariance for the label and the formal one for
+COLMAP, which shares the map. If the estimate is consistent and the reference exact, the NEES is
+χ²-distributed: its mean is the number of degrees of freedom, and 95 % of the images fall inside
+the two-sided 95 % band (0.22–9.35 for 3 dof, 1.24–14.4 for 6 dof).
+
+| NEES: mean (% of images in the 95 % band) | position | attitude | position + attitude |
+|---|---|---|---|
+| simulated images, against the true pose (3 × 200 trials) | 3.2 (94 %) | 3.1 (95 %) | 6.2 (94 %) |
+| `catalog` against the gravity-science trajectory, formal | 520 (0 %) | 562 (2 %) | 2.7 × 10⁶ (0 %) |
+| `catalog` against the gravity-science trajectory, considered | 3.5 (92 %) | 4.2 (85 %) | 7.3 (92 %) |
+| `catalog` against the label, formal | 416 (0 %) | 457 (0 %) | 8.1 × 10⁵ (0 %) |
+| `catalog` against the label, considered | 2.7 (98 %) | 2.6 (100 %) | 5.2 (97 %) |
+| `catalog` against COLMAP, formal | 38 (20 %) | 15 (35 %) | 81 (5 %) |
+| `opnav022` against the label, formal | 693 (0 %) | 439 (0 %) | 1.4 × 10⁶ (0 %) |
+| `opnav022` against the label, considered | 10 (53 %) | 23 (0 %) | 31 (0 %) |
+
+The simulation (the scene of `tests/test_pose.py`: 400 landmarks seen from 5,500 km with
+0.3 px of pixel noise and no map error) shows that the formal covariance describes the
+measurement noise. On the Dawn images the formal NEES is in the hundreds: the map's error is
+5–25 times the formal 1σ, and every pose solved on the map has it.
+
+- **The gravity-science trajectory** is the independent test. The Dawn gravity team estimated
+  the spacecraft trajectory and the camera pointing again with the data of the whole Vesta
+  mission, and delivered them to NAIF in 2022 (kernels `dawn_grv_110723_120725_221108_v1.bsp`
+  and `dawn_fc2_110723_120725_grv221108_v1.bc` in
+  <https://naif.jpl.nasa.gov/pub/naif/DAWN/kernels/>; the pipeline does not use them). They
+  cover all 130 catalog positions and 101 of the attitudes, but not OPNAV_022. Against them
+  the considered covariance is consistent in position and in position + attitude, and slightly
+  optimistic in attitude (mean 4.2 for 3 dof).
+- **The label**, against the considered covariance, is in the band for 97–100 % of the catalog
+  images. This test is not independent: the map error is estimated from the same images'
+  COLMAP − label differences. For OPNAV_022 the label pointing is off by 3′ (the label pose puts
+  the landmarks 4.6 px RMS from where they are measured, against 1.8 px for the catalog), more
+  than the map error, so the attitude NEES stays high.
+- **COLMAP** shares the landmark map with the estimate, so the comparison uses the formal
+  covariance. Its positions differ from the estimate by 2–3 times the formal 1σ, which is the
+  COLMAP poses' own error (from the bundle adjustment's weak modes) seen through the map.
+
+**Why the map error has no cross terms.** In the COLMAP − label differences, each rotation comes
+paired with the sideways shift that keeps the body centre on its pixel (correlations up to 0.8).
+Kept in the considered covariance, these cross terms make the joint position + attitude NEES
+against the gravity-science trajectory 26 (1 % in the band) for 6 dof. The pairing belongs to
+COLMAP's weak mode and the label's errors, not to the error of a pose solved on the map, so
+`map_scatter` sets them to zero. The joint NEES is then 7.3 (92 % in the band).
+
+#### Absolute accuracy
+
+Against the gravity-science trajectory, the 3-D RMS position error of the catalog images is:
+
+| | 3-D RMS | mean R / T / N | 1σ scatter R / T / N |
+|---|---|---|---|
+| label (2011 navigation SPK) | 0.74 km | 0.16 / −0.55 / 0.21 km | 0.07 / 0.05 / 0.42 km |
+| COLMAP (georeferenced to the labels) | 1.59 km | 0.16 / −0.33 / 0.20 km | 0.91 / 1.02 / 0.72 km |
+| this estimate, NCC noise model | 1.61 km | −0.01 / −0.58 / 0.25 km | 0.85 / 1.02 / 0.67 km |
+| this estimate, σ = 0.3 px and 1 px floor (before) | 2.14 km | | |
+
+The label attitude is off by (21, 22, −10)″ on average about the camera x, y and z axes, with a
+different offset in RC3 and RC3B. The map is tied to the labels by the georeferencing, so the
+estimate inherits their mean offset (compare the mean columns). Its scatter, 0.7–1.0 km per
+axis, is the map's error: the estimate and COLMAP have nearly the same error, so it comes from
+the map, not from the matching. See [Accuracy and caveats](#accuracy-and-caveats).
 
 ### Output files
 
@@ -430,10 +543,10 @@ Each run is written to `<workdir>/navigation/<name>/`:
 | `metadata.csv` | label geometry of the new images, as for the catalog |
 | `matches.csv` | one row per searched (image, landmark): a priori and measured pixel (`u_apriori`, `v_apriori`, `u`, `v`, and the same point in the `sample_ik, line_ik` and `fits_col, fits_row` conventions), `ncc` and the runner-up `ncc_second`, `accepted`, `inlier`, post-fit `residual_u/v_px`, the reference view used and its Sun-direction difference, emission, incidence, range |
 | `poses.csv` | per image: landmarks searched, accepted and kept; the pass-1 shift; median NCC; pre-fit and post-fit RMS; the boresight correction `du_px, dv_px`, `twist_deg` and `correction_arcsec`; the corrected attitude `qw..qz` and its 1σ `sigma_rx/ry/rz_arcsec`; the position `x/y/z_km` (the label's unless `--estimate-position`). With `--catalog-images`, also the RMS distance to the landmarks projected with the COLMAP pose: of the NCC measurements (`sfm_measurement_rms_px`), the corrected pose (`sfm_estimate_rms_px`) and the label pose (`sfm_apriori_rms_px`) |
-| `relative_pose.csv` | per image, from `pose`: body-fixed position `x/y/z_km` and attitude `qw..qz`; the same in J2000 (`j2000_*`); the sub-spacecraft point; the body-centre pixel `target_u/v_px` and its 1σ; the 1σ along range, east and north and about the three camera axes; the position covariance `cov_xx..zz_km2`; and the differences from the label (`*_minus_label_*`), from the attitude-only fit (`*_ncc_*`) and, for the catalog images, from COLMAP (`*_sfm_*`) |
+| `relative_pose.csv` | per image, from `pose`: matches used, `num_duplicates` dropped and `num_inliers` kept, the post-fit `rms_px` and the `median_sigma_px` of the noise model; body-fixed position `x/y/z_km` and attitude `qw..qz`; the same in J2000 (`j2000_*`); the sub-spacecraft point; the body-centre pixel `target_u/v_px` and its 1σ; the 1σ along range, east and north, in RTN (`sigma_radial/transverse/normal_km`) and about the three camera axes (`sigma_rx/ry/rz_arcsec`); the same for the considered covariance (`consider_sigma_radial_km..consider_sigma_rz_arcsec`); the full formal 6 × 6 covariance (`cov_xx..zz_km2`, `cov_rxrx..rzrz_arcsec2`, `cov_rxx..rzz_arcsec_km`; `pose_covariances` rebuilds it); and the differences from the label (`*_minus_label_*`, including RTN `radial/transverse/normal_minus_label_km`, Euler angles `rx/ry/rz_minus_label_arcsec` and the NEES `nees_position/attitude/pose_label`, formal, and `nees_*_label_consider`, considered), from the attitude-only fit (`*_ncc_*`) and, for the catalog images, from COLMAP (`*_sfm_*`) |
 | `trajectory.csv` | per image: the smoothed position, its formal 1σ along range, east and north, the residual about the arc, the arc's `chi2_dof`, and smoothed minus label |
-| `summary.json` | `matching` and `relative_pose` blocks: counts, medians and the options used |
-| `plots/` | the five figures below |
+| `summary.json` | `matching` and `relative_pose` blocks: counts, medians, the NEES statistics, the NCC noise table (`noise_table`: NCC and σ per bin), the map error (`map_sigma`) and the options used |
+| `plots/` | the six figures below |
 
 All attitudes are scalar-first quaternions of the body-fixed → camera rotation (camera x right,
 y down, z along the boresight). Positions are body-fixed km unless marked J2000.
@@ -445,10 +558,12 @@ y down, z along the boresight). Positions are body-fixed km unless marked J2000.
 | `03_residuals` | measured − a priori (a common shift is a pointing error), measured − estimated, and the density of the post-fit residuals |
 | `04_navigation` | per image: the boresight correction, the pre-fit and post-fit RMS, the landmarks searched, accepted and kept, and the median NCC |
 | `05_relative_pose` | range, east and north minus the label with ±1σ and the smoothed arc; attitude minus the label for both fits; RMS for the label, attitude-only and 6-parameter fits; scatter against the formal 1σ |
+| `06_pose_errors` | position minus the label (and COLMAP) in RTN and attitude error as 3-2-1 Euler angles, inside the formal and the considered ±3σ; the NEES of position, attitude and both against the 95 % χ² band (the label against the considered covariance, COLMAP against the formal one) |
 
 For example: [the NCC matches on an OPNAV_022 image](examples/vesta_rc3/navigation/opnav022/plots/01_matches.pdf),
 [maplets, renderings and image chips](examples/vesta_rc3/navigation/opnav022/plots/02_chips.pdf) and
-[the relative pose of the catalog images](examples/vesta_rc3/navigation/catalog/plots/05_relative_pose.pdf).
+[the relative pose of the catalog images](examples/vesta_rc3/navigation/catalog/plots/05_relative_pose.pdf) and
+[its errors in RTN and Euler angles with the formal and considered ±3σ and the NEES](examples/vesta_rc3/navigation/catalog/plots/06_pose_errors.pdf).
 
 ## Hera: Didymos and Dimorphos
 
@@ -560,8 +675,8 @@ jupyter lab notebooks/test_everything.ipynb
 jupyter execute --inplace notebooks/test_everything.ipynb
 ```
 
-The committed copy was run on the full RC3 workspace with both navigation runs, where all 104 checks
-pass. With only the committed examples, 81 checks run and pass.
+The committed copy was run on the full RC3 workspace with both navigation runs, where all 112 checks
+pass. With only the committed examples, 89 checks run and pass.
 
 ## Validation: two independent mapping modes
 
@@ -623,9 +738,18 @@ absolute position is set by how each mode is tied to the labels.
   an albedo and slope model as stereophotoclinometry does. A landmark is therefore searched only
   when one of its reference views has a Sun direction within 30° of the new image's. Images under
   lighting very different from RC3 and RC3B find fewer landmarks.
-- **Navigation inherits the weak mode.** The relative pose separates range (about 0.1 km) well, and
-  lateral position from pointing only to 0.3–0.5 km. Over a full rotation the scatter is about
-  twice the formal 1σ in range and north (see [Results](#results)).
+- **Navigation inherits the map's error.** The pixel noise alone would give 0.04 km in range and
+  0.13–0.18 km sideways. The error of the landmark map, which every pose solved on it shares, is
+  about 0.8–0.9 km and 25–50″ per axis, and it dominates: against the Dawn gravity-science
+  trajectory the catalog poses are good to 1.6 km RMS (3-D), the same as the COLMAP poses, while
+  the labels are good to 0.74 km. Use the considered covariance (`consider_sigma_*`), not the
+  formal one (see [Consistency with the covariance](#consistency-with-the-covariance)). Better
+  matching does not help beyond this point: refining the landmarks by least squares on the
+  navigation residuals, or tying the attitude to the label, changed the error against the
+  gravity-science trajectory by less than 0.1 km. A better map does: in an offline test, a
+  bundle adjustment that keeps the cameras near their label poses (10–30″ and 0.25 km), instead
+  of a free one georeferenced afterwards, brought the catalog cameras to 0.9 km and the poses
+  solved on that map to 1.2 km.
 - `--max-view-angle` (40°) and the 8-px mask erosion are tuned for this approach geometry. Closer
   phases need smaller angles or `--matching exhaustive`.
 
@@ -650,7 +774,7 @@ calibration. It is not the tool that builds the catalog.
 ## Tests
 
 ```bash
-pytest -q        # 100 tests, about 10 s, no network and no COLMAP needed
+pytest -q        # 112 tests (the SPICE test is skipped), about 15 s, no network and no COLMAP needed
 ASTEROID_COLMAP_HERA_KERNELS=hera/kernels pytest -q   # also the SPICE test, with the Hera kernels
 ```
 
@@ -668,7 +792,12 @@ The tests cover:
 - masked NCC maps, sub-pixel peaks and the runner-up peak;
 - the attitude fit with outliers, maplet save and load, and the maplet tangent planes;
 - POSIT, RANSAC PnP and the six-parameter fit, including a covariance that matches the scatter of
-  30 noisy trials;
+  30 noisy trials and a NEES of position, attitude and both that is χ²-distributed against the
+  true pose; the NEES bands, the RTN axes of a circular orbit, and the covariance columns;
+- the pose measurement model: duplicate matches, the NCC noise table and the per-match σ, a
+  per-match weighting that beats a uniform one, the attitude prior, and the map error (its
+  second moment, block-diagonal, rotated into each pose) in the considered covariance and its
+  NEES;
 - the smoothed arc's χ²/dof and smoothing;
 - least-squares matching (affine and radiometric recovery, rejections), the tangent-plane warps,
   and the refinement of a synthetic three-view scene;

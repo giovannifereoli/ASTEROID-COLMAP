@@ -76,3 +76,30 @@ def test_length_units():
 def test_sequence_colours_follow_the_shared_cycle():
     c = plots._seq_colors(["a", "b", "c"])
     assert list(c.values()) == list(plots.FIG.CYCLE[:3])
+
+
+def test_pose_error_figure(tmp_path):
+    n = 20
+    rng = np.random.default_rng(2)
+    t = pd.date_range("2011-07-24T06:00", periods=n, freq="15min")
+    rel = pd.DataFrame({"utc": t.strftime("%Y-%m-%dT%H:%M:%S"), "success": True})
+    for k, s in (("radial", 0.1), ("transverse", 0.4), ("normal", 0.4)):
+        rel[f"sigma_{k}_km"] = s
+        rel[f"{k}_minus_label_km"] = rng.normal(scale=s, size=n)
+    for k, s in (("rx", 20.0), ("ry", 20.0), ("rz", 5.0)):
+        rel[f"sigma_{k}_arcsec"] = s
+        rel[f"{k}_minus_label_arcsec"] = rng.normal(scale=s, size=n)
+    for k, dof in (("position", 3), ("attitude", 3), ("pose", 6)):
+        rel[f"nees_{k}_label"] = rng.chisquare(dof, size=n)
+    pdf = plots.plot_pose_errors(tmp_path, rel, "Vesta")
+    assert pdf == tmp_path / "06_pose_errors.pdf" and pdf.exists()
+    assert _pdf_width_pt(pdf) == pytest.approx(plots.WIDTH * 72, rel=0.005)
+    # with the considered covariance: a second band, the label NEES against it
+    for k in ("radial", "transverse", "normal"):
+        rel[f"consider_sigma_{k}_km"] = 0.8
+    for k in ("rx", "ry", "rz"):
+        rel[f"consider_sigma_{k}_arcsec"] = 40.0
+    for k, dof in (("position", 3), ("attitude", 3), ("pose", 6)):
+        rel[f"nees_{k}_label_consider"] = rng.chisquare(dof, size=n)
+    pdf = plots.plot_pose_errors(tmp_path / "c", rel, "Vesta")
+    assert _pdf_width_pt(pdf) == pytest.approx(plots.WIDTH * 72, rel=0.005)

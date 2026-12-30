@@ -2022,7 +2022,7 @@ def plot_relative_pose(out_dir: Path, rel: pd.DataFrame, traj: pd.DataFrame | No
         ``05_relative_pose.pdf`` (the PNG instead, when one is written).
     """
     Path(out_dir).mkdir(parents=True, exist_ok=True)
-    p = rel[rel.success.astype(bool)].assign(time=lambda d: pd.to_datetime(d.utc))
+    p = rel[rel.success.astype(bool)].copy().assign(time=lambda d: pd.to_datetime(d.utc))
     p = p.sort_values("time").reset_index(drop=True)
     t0 = p.time.min()
     hours = ((p.time - t0).dt.total_seconds() / 3600).to_numpy()
@@ -2130,12 +2130,138 @@ def plot_relative_pose(out_dir: Path, rel: pd.DataFrame, traj: pd.DataFrame | No
 
 
 @_styled
+def plot_pose_errors(out_dir: Path, rel: pd.DataFrame, target: str = "the body") -> Path:
+    """Navigation figure 06: relative-pose errors against the references, with the covariance.
+
+    Top row: the solved position minus each reference (label, and COLMAP for catalog images)
+    in the RTN frame of the label trajectory (:func:`~asteroid_colmap.pose.rtn_axes`). Middle
+    row: the attitude error as 3-2-1 Euler angles about the camera x, y and z (boresight) axes.
+    Both rows shade the formal +-3-sigma of the estimate (pixel noise only) and, lighter, the
+    considered +-3-sigma, which adds the error of the landmark map
+    (:func:`~asteroid_colmap.pose.map_covariance`). Bottom row: the normalised estimation error
+    squared (NEES) of the position, the attitude and both, against the two-sided 95 %
+    chi-square band: a consistent estimate measured against an exact reference has 95 % of its
+    images inside the band and a median near the number of degrees of freedom. The label NEES
+    uses the considered covariance (when there is one), the COLMAP NEES the formal one: COLMAP
+    poses sit on the same map, so its error cancels.
+
+    Parameters
+    ----------
+    out_dir : pathlib.Path
+        Output directory.
+    rel : pandas.DataFrame
+        Output of :func:`~asteroid_colmap.pose.relative_poses`, with the RTN, Euler and NEES
+        columns.
+    target : str
+        Body name for the key's title.
+
+    Returns
+    -------
+    pathlib.Path
+        ``06_pose_errors.pdf`` (the PNG instead, when one is written).
+    """
+    from .pose import CAMERA_AXES, RTN, nees_interval
+
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    p = rel[rel.success.astype(bool)].copy().assign(time=lambda d: pd.to_datetime(d.utc))
+    p = p.sort_values("time").reset_index(drop=True)
+    hours = ((p.time - p.time.min()).dt.total_seconds() / 3600).to_numpy()
+    refs = [(tag, name, ROLE[role]) for tag, name, role in
+            (("label", "Label", "predicted"), ("sfm", "COLMAP", "colmap"))
+            if f"nees_pose_{tag}" in p and p[f"nees_pose_{tag}"].notna().any()]
+    pos_cols = [f"{k}_minus_{t}_km" for k in RTN for t, _, _ in refs]
+    sig_cols = [f"{pre}sigma_{k}_km" for k in RTN
+                for pre in ("", "consider_") if f"{pre}sigma_{k}_km" in p]
+    unit, f = _unit_for_values(np.r_[p[pos_cols].to_numpy().ravel(),
+                                     3 * p[sig_cols].to_numpy().ravel()])
+    fig, axes = plt.subplots(3, 3, figsize=(WIDTH, 5.4), sharex=True, layout="constrained")
+    fig.get_layout_engine().set(w_pad=0.02, h_pad=0.03, wspace=0.05, hspace=0.06)
+    dot = dict(marker="o", ms=2.6, lw=0)
+    band = FIG.tint(ROLE["measured"], 0.35)
+    cband = FIG.tint(ROLE["measured"], 0.12)
+    has_c = "consider_sigma_radial_km" in p and p["consider_sigma_radial_km"].notna().any()
+
+    def envelope(ax, sigma, csigma=None):
+        if csigma is not None:
+            xx, c3 = _gap_nan(hours, 3 * csigma)
+            ax.fill_between(xx, -c3, c3, color=cband, lw=0, zorder=0.5)
+        xx, s3 = _gap_nan(hours, 3 * sigma)
+        ax.fill_between(xx, -s3, s3, color=band, lw=0, zorder=1)
+        ax.axhline(0, color=REF, lw=0.6, zorder=2)
+
+    def median3(sig, csig):
+        def fmt(v):
+            return f"{v:.0f}" if v >= 10 else f"{v:.2g}"
+        txt = fmt(3 * np.nanmedian(sig))
+        return txt + (f" / {fmt(3 * np.nanmedian(csig))}" if csig is not None else "")
+
+    def errors(ax, col_fmt, scale):
+        for tag, name, color in refs:
+            ax.plot(hours, p[col_fmt.format(tag)] * scale, zorder=3, **dot, **FIG.marker(color))
+
+    names = {"radial": "Radial", "transverse": "Transverse", "normal": "Normal"}
+    for ax, k, letter in zip(axes[0], RTN, "abc"):
+        sig = p[f"sigma_{k}_km"].to_numpy() * f
+        csig = p[f"consider_sigma_{k}_km"].to_numpy() * f if has_c else None
+        envelope(ax, sig, csig)
+        errors(ax, f"{k}_minus_{{}}_km", f)
+        _title(ax, f"({letter}) {names[k]} (3σ {median3(sig, csig)} {unit})")
+        _value_grid(ax)
+    axes[0, 0].set_ylabel(f"Position Error  [{unit}]")
+    axis_name = {"rx": r"$\phi$ About Camera x", "ry": r"$\theta$ About Camera y",
+                 "rz": r"$\psi$ About the Boresight"}
+    for ax, k, letter in zip(axes[1], CAMERA_AXES, "def"):
+        sig = p[f"sigma_{k}_arcsec"].to_numpy()
+        csig = p[f"consider_sigma_{k}_arcsec"].to_numpy() if has_c else None
+        envelope(ax, sig, csig)
+        errors(ax, f"{k}_minus_{{}}_arcsec", 1.0)
+        _title(ax, f"({letter}) {axis_name[k]} (3σ {median3(sig, csig)}"
+                   r"$^{\prime\prime}$)")
+        _value_grid(ax)
+    axes[1, 0].set_ylabel("Attitude Error  [arcsec]")
+
+    inside = {}
+    for ax, (k, dof), letter in zip(axes[2], (("position", 3), ("attitude", 3), ("pose", 6)), "ghi"):
+        lo, hi = nees_interval(dof)
+        ax.axhspan(lo, hi, color="0.9", lw=0, zorder=1)
+        ax.axhline(dof, color=REF, lw=0.6, ls="--", zorder=2)
+        for tag, name, color in refs:
+            col = f"nees_{k}_{tag}_consider"
+            v = p[col if col in p and p[col].notna().any() else f"nees_{k}_{tag}"].to_numpy()
+            ax.plot(hours, v, zorder=3, **dot, **FIG.marker(color))
+            inside.setdefault(tag, {})[k] = (np.mean((v >= lo) & (v <= hi)), np.nanmedian(v))
+        ax.set_yscale("log")
+        ax.yaxis.set_minor_locator(NullLocator())
+        _title(ax, f"({letter}) {k.title()} NEES ({dof} dof)")
+        _value_grid(ax)
+        ax.set_xlabel("Hours Since the First Image  [h]")
+    axes[2, 0].set_ylabel("NEES  [-]")
+
+    handles = [Patch(color=band, label=r"Formal $\pm3\sigma$ (Pixel Noise)")]
+    if has_c:
+        handles.append(Patch(color=cband, label=r"Considered $\pm3\sigma$ (+ Map Error)"))
+    for tag, name, color in refs:
+        stats = " / ".join(f"{100 * inside[tag][k][0]:.0f}" for k in ("position", "attitude", "pose"))
+        cov = "Considered" if tag == "label" and has_c else "Formal"
+        handles.append(Line2D([], [], label=f"Estimate − {name}: {stats} % in Band ({cov})",
+                              **dot, **FIG.marker(color)))
+    handles += [Patch(color="0.9", label="NEES 95 % χ² Band"),
+                Line2D([], [], color=REF, lw=0.6, ls="--", label="Expected NEES (dof)")]
+    _fig_key(fig, handles, ncol=3,
+             title=f"Relative Pose to {target} Against the References: {len(p)} Images; "
+                   "Position in RTN of the Label Trajectory, Attitude as 3-2-1 Euler Angles\n"
+                   "Titles: Median 3σ, Formal / Considered; NEES in Band: Position / Attitude / "
+                   "Pose, Against the Covariance in Brackets")
+    return _save(fig, Path(out_dir) / "06_pose_errors.pdf")
+
+
+@_styled
 def make_navigation_plots(out_dir: str | Path, meta: pd.DataFrame, matches: pd.DataFrame,
                           poses: pd.DataFrame, t, camera, flip: str | None = None,
                           image: str | None = None, relative: pd.DataFrame | None = None,
                           trajectory: pd.DataFrame | None = None,
                           target: str = "the body") -> list[Path]:
-    """Draw the navigation figures of a matching run (05 only with ``relative``).
+    """Draw the navigation figures of a matching run (05 and 06 only with ``relative``).
 
     Parameters
     ----------
@@ -2187,4 +2313,6 @@ def make_navigation_plots(out_dir: str | Path, meta: pd.DataFrame, matches: pd.D
            plot_nav_timeline(out_dir, poses)]
     if relative is not None and relative.success.astype(bool).any():
         out.append(plot_relative_pose(out_dir, relative, trajectory, target))
+        if "nees_pose_label" in relative:
+            out.append(plot_pose_errors(out_dir, relative, target))
     return _all_formats(out)

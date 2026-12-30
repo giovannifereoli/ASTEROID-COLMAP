@@ -435,8 +435,11 @@ def cmd_pose(args, ws: Workspace):
 
     Solves position and attitude without the label pose (:mod:`~asteroid_colmap.pose`), fits a
     smooth arc per sequence, compares both with the label and, for catalog images, with the
-    COLMAP pose. Writes ``relative_pose.csv``, ``trajectory.csv``, a ``relative_pose`` section
-    of ``summary.json`` and navigation figure 05 to the run folder.
+    COLMAP pose. The considered covariance adds the error of the landmark map, read from the
+    catalog's own cameras against their labels (:func:`~asteroid_colmap.pose.map_scatter`;
+    ``--no-consider`` skips it). Writes ``relative_pose.csv``,
+    ``trajectory.csv``, a ``relative_pose`` section of ``summary.json`` and navigation
+    figures 05 and 06 to the run folder.
 
     Parameters
     ----------
@@ -452,18 +455,22 @@ def cmd_pose(args, ws: Workspace):
     import pandas as pd
 
     from .metadata import load_metadata
-    from .plots import plot_relative_pose
-    from .pose import PoseOptions, fit_trajectory, relative_poses, summarize_relative
+    from .plots import plot_pose_errors, plot_relative_pose
+    from .pose import PoseOptions, fit_trajectory, map_scatter, relative_poses, summarize_relative
 
     ds = get_dataset(args.dataset)
     run = _run_dir(ws, args.name)
     names = {f.name for f in dataclasses.fields(PoseOptions)}
     opt = PoseOptions(**{k: v for k, v in vars(args).items() if k in names and v is not None})
     cams = ws.catalog / "cameras.csv"
+    cameras = pd.read_csv(cams) if cams.exists() else None
+    scatter = None
+    if cameras is not None and not args.no_consider and ws.metadata_csv.exists():
+        scatter = map_scatter(cameras, load_metadata(ws.metadata_csv), ds.body)
     rel = relative_poses(pd.read_csv(run / "matches.csv"), load_metadata(run / "metadata.csv"),
                          ds.body, _camera(args, ds), opt,
-                         ncc_poses=pd.read_csv(run / "poses.csv"),
-                         catalog_cameras=pd.read_csv(cams) if cams.exists() else None)
+                         ncc_poses=pd.read_csv(run / "poses.csv"), catalog_cameras=cameras,
+                         map_scatter=scatter)
     traj = fit_trajectory(rel, ds.body, degree=args.degree)
     rel.to_csv(run / "relative_pose.csv", index=False)
     traj.to_csv(run / "trajectory.csv", index=False)
@@ -476,6 +483,7 @@ def cmd_pose(args, ws: Workspace):
     if s["num_images_with_pose"]:
         print(plot_relative_pose(run / "plots", rel, traj if len(traj) else None, ds.body.name,
                                  formats=tuple(args.formats)))
+        print(plot_pose_errors(run / "plots", rel, ds.body.name, formats=tuple(args.formats)))
 
 
 def cmd_run(args, ws: Workspace):
@@ -711,9 +719,20 @@ def _add_pose(p):
     """Add the options of the ``pose`` step (defaults live in ``PoseOptions``)."""
     p.add_argument("--name", help="run folder under <workdir>/navigation (default: the only one)")
     p.add_argument("--degree", type=int, default=2, help="polynomial degree of the smoothed arc")
-    p.add_argument("--sigma", dest="sigma_px", type=float, help="measurement noise, px (0.3)")
+    p.add_argument("--sigma", dest="sigma_px", type=float,
+                   help="measurement noise, px (0.3; first pass only with --noise-model ncc)")
+    p.add_argument("--noise-model", choices=["ncc", "fixed"],
+                   help="noise of a match: calibrated against its NCC peak (ncc, default) or "
+                        "--sigma for all (fixed)")
+    p.add_argument("--dedup", dest="dedup_px", type=float,
+                   help="keep one match of those closer than this, px (4; 0 keeps all)")
     p.add_argument("--ransac-threshold", dest="ransac_threshold_px", type=float,
                    help="RANSAC inlier threshold, px (2)")
+    p.add_argument("--attitude-prior", dest="attitude_prior_arcsec", type=float,
+                   help="1-sigma of a prior on the label (star-tracker) attitude, arcsec "
+                        "(default: none)")
+    p.add_argument("--no-consider", action="store_true",
+                   help="leave the landmark map's error out of the considered covariance")
 
 
 def _add_formats(p):
